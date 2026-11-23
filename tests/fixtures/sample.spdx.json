@@ -13,7 +13,7 @@
         {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
          "referenceLocator": "pkg:generic/openssl@3.0.13"}
       ],
-      "checksums": [{"algorithm": "SHA256", "checksumValue": "abc123"}]
+      "checksums": [{"algorithm": "SHA256", "checksumValue": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12"}]
     },
     {
       "SPDXID": "SPDXRef-zlib",

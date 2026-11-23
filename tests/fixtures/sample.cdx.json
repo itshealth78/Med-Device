@@ -10,7 +10,7 @@
       "supplier": {"name": "OpenSSL Project"},
       "purl": "pkg:generic/openssl@3.0.13",
       "licenses": [{"license": {"id": "Apache-2.0"}}],
-      "hashes": [{"alg": "SHA-256", "content": "abc123"}]
+      "hashes": [{"alg": "SHA-256", "content": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12"}]
     },
     {
       "bom-ref": "ref-zlib",

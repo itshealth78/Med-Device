@@ -1,27 +1,32 @@
 import re
 from urllib.parse import unquote
 
-MAX_INPUT = 2048  # longer source text is never scrubbed: it is dropped or truncated instead
+MAX_INPUT = 2048  # identifiers and names longer than this are dropped, not scrubbed
 
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _SCP = re.compile(r"^[^@/\s]+@([^:/\s]+):(.+)$")
-_URL_QUALIFIERS = ("repository_url", "download_url", "vcs_url")
-_DELIMS = frozenset("<(\"',;")
+_DIGEST = re.compile(r"^(sha(1|224|256|384|512)|md5|blake2[bs]?|blake3):[0-9a-f]{16,}$", re.IGNORECASE)
 
+
+# ---------------------------------------------------------------- free text
+# Deny-heuristics for supplier/license/version/name/justification text. Identifiers
+# use the allow-list further down instead.
 
 def has_credentials(text: str) -> bool:
     """True when some "@" is preceded by userinfo containing ":" (user:pw@host,
-    :pw@host, user:@host, user:p/w@host). One linear pass, no backtracking. Userinfo
-    reaches back to the start of the whitespace-separated token or to a delimiter
-    such as "<" or "(" or an earlier "@"."""
+    :pw@host, user:@host, user:p/w@host, u:pw,@h). One linear pass, no backtracking.
+    Userinfo reaches back to the start of the whitespace-separated token or to an
+    earlier "@". An "@" followed by a digest (app@sha256:<hex>) is not userinfo."""
+    if "@" not in text:
+        return False
     for token in text.split():
+        if "@" not in token:
+            continue
         colon = False
-        for ch in token:
+        for i, ch in enumerate(token):
             if ch == "@":
-                if colon:
+                if colon and not _DIGEST.match(token[i + 1:]):
                     return True
-                colon = False
-            elif ch in _DELIMS:
                 colon = False
             elif ch == ":":
                 colon = True
@@ -56,7 +61,7 @@ def _basename(path: str) -> str:
     return re.split(r"[?#]", path)[0].rstrip("/").rsplit("/", 1)[-1]
 
 
-def _clean_token(tok: str) -> str:
+def _clean_once(tok: str) -> str:
     # only URL-shaped or credential-shaped tokens are rewritten; other free text is untouched
     scheme = _SCHEME.match(tok)
     if scheme or "://" in tok:
@@ -70,28 +75,64 @@ def _clean_token(tok: str) -> str:
         host = re.split(r"[?#]", host)[0]
         base = _basename(path) if slash else ""
         return f"{prefix}{host}/.../{base}" if base else f"{prefix}{host}"
+    if has_credentials(tok):
+        return _cut_query(tok.rpartition("@")[2])
     scp = _SCP.match(tok)
     if scp:
         return f"{scp.group(1)}:{_basename(scp.group(2))}"
-    if has_credentials(tok):
-        return _cut_query(tok.rpartition("@")[2]) if "@" in tok else tok
     if _token_userinfo(tok):
         return _cut_query(tok.partition("@")[2])
     return _cut_query(tok)
 
 
+def _clean_token(tok: str) -> str:
+    # re-check after every transformation: a rewrite can expose a second credential
+    for _ in range(5):
+        cleaned = _clean_once(tok)
+        if cleaned == tok:
+            break
+        tok = cleaned
+    return "" if has_credentials(tok) else tok
+
+
+def scrub(value: str, limit: int = 200) -> tuple[str, bool]:
+    """Source text made safe to echo into a justification or free-text field, and
+    whether it was altered by anything beyond whitespace collapse. The FULL input
+    is scrubbed first (linear time); only then is the result truncated, at a
+    whitespace boundary with the partial final token dropped, plus an ellipsis.
+    Control characters are removed, URL-shaped tokens keep scheme, host and
+    basename, credential-shaped tokens lose their userinfo (or are dropped)."""
+    printable = value if value.isprintable() else "".join(
+        ch for ch in value if ch.isprintable() or ch.isspace())
+    text = " ".join(t for t in map(_clean_token, printable.split()) if t)
+    if len(text) > limit:
+        head = text[: limit - 1]
+        text = (head.rsplit(" ", 1)[0] if " " in head else "") + "…"
+    return text, text != " ".join(value.split())
+
+
 def safe_text(value: str, limit: int = 200) -> str:
-    """Source text made safe to echo into a justification or free-text field:
-    control characters removed, whitespace collapsed, URL-shaped tokens reduced
-    to scheme, host and basename without userinfo/query/fragment, then truncated.
-    Other text is left as written."""
-    printable = "".join(ch for ch in value[:MAX_INPUT] if ch.isprintable() or ch.isspace())
-    text = " ".join(_clean_token(t) for t in printable.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return scrub(value, limit)[0]
 
 
 def is_url(value: str) -> bool:
     return bool(_SCHEME.match(value.strip()))
+
+
+# -------------------------------------------------------------- identifiers
+# purl/CPE are accepted only when they fully match a strict grammar; anything else is
+# dropped (the caller flags it). A returned value that differs from the input means
+# something was dropped.
+
+_PURL_TYPE = re.compile(r"[a-z][a-z0-9.+-]*")
+_PURL_SEGMENT = re.compile(r"[A-Za-z0-9._~%+-]+")
+_PURL_VERSION = re.compile(r"[A-Za-z0-9._~%+!:-]+")
+_QUAL_KEY = re.compile(r"[a-z0-9._-]+")
+_QUAL_VALUE = re.compile(r"[A-Za-z0-9._~%+,:-]*")
+_SECRET_KEYS = ("repository_url", "download_url", "vcs_url", "token", "apikey", "api_key",
+                "api-key", "access_key", "access-key", "password", "passwd", "secret",
+                "auth", "credential")
+_CPE_FIELD = re.compile(r"[A-Za-z0-9._~%*?!+\\-]*")
 
 
 def _decode(value: str) -> tuple[str, bool]:
@@ -104,38 +145,70 @@ def _decode(value: str) -> tuple[str, bool]:
     return value, unquote(value) == value
 
 
-def _tainted(value: str) -> bool:
+def _clean_decoded(value: str, *, strict: bool = False) -> bool:
+    """The fully decoded text hides no URL or credential. strict (qualifier values)
+    additionally rejects path/query/userinfo punctuation."""
     decoded, settled = _decode(value)
-    return not settled or "://" in decoded or has_credentials(decoded)
+    if not settled or "://" in decoded or has_credentials(decoded):
+        return False
+    return not (strict and any(c in decoded for c in "/?=&@#\\"))
 
 
-def safe_purl(identifier: str) -> str:
-    """A purl/CPE with credentials and fetch locations removed, preferring to drop
-    over rewriting. A tainted namespace/name/version (or any tainted non-purl
-    identifier) drops the whole identifier (empty string); a tainted qualifier or
-    subpath, and the repository_url/download_url/vcs_url qualifiers, are dropped
-    alone. An untouched identifier is returned byte-identical, so a changed return
-    value means something was dropped."""
-    value = identifier.strip()
-    if len(value) > MAX_INPUT:
-        return ""
-    if not value.lower().startswith("pkg:"):
-        return "" if _tainted(value) else value
+def _valid_segments(text: str) -> bool:
+    return all(_PURL_SEGMENT.fullmatch(s) for s in text.split("/")) and _clean_decoded(text)
+
+
+def _safe_purl(value: str) -> str:
     head, hash_sep, subpath = value.partition("#")  # all text after the first "#" is subpath
     path, query_sep, query = head.partition("?")
-    # the type ("pkg:npm") is not part of the userinfo check: "pkg:npm/foo@1" is benign
-    if _tainted(path[4:].partition("/")[2]) or _tainted(path[4:].partition("/")[0]):
+    ptype, slash, rest = path[4:].partition("/")
+    if not _PURL_TYPE.fullmatch(ptype) or not slash or rest.count("@") > 1:
+        return ""
+    name_part, at, version = rest.partition("@")
+    if not _valid_segments(name_part):
+        return ""
+    if at and not (_PURL_VERSION.fullmatch(version) and _clean_decoded(version)):
         return ""
     dropped = False
     kept = []
     for part in query.split("&") if query_sep else []:
-        key = part.partition("=")[0]
-        if _decode(key)[0].lower() in _URL_QUALIFIERS or _tainted(part):
+        key, eq, val = part.partition("=")
+        key_l = key.lower()
+        if (eq and _QUAL_KEY.fullmatch(key_l) and _QUAL_VALUE.fullmatch(val)
+                and not any(k in key_l for k in _SECRET_KEYS)
+                and _clean_decoded(val, strict=True)):
+            kept.append(part)
+        else:
             dropped = True
-            continue
-        kept.append(part)
-    if hash_sep and _tainted(subpath):
+    if hash_sep and not _valid_segments(subpath):
         hash_sep, subpath, dropped = "", "", True
     if not dropped:
         return value
     return path + ("?" + "&".join(kept) if kept else "") + hash_sep + subpath
+
+
+def _safe_cpe(value: str) -> str:
+    if value.startswith("cpe:2.3:"):
+        fields = value[8:].split(":")
+        ok = len(fields) == 11
+    elif value.startswith("cpe:/"):
+        fields = value[5:].split(":")
+        ok = 1 <= len(fields) <= 7
+    else:
+        return ""
+    ok = ok and all(_CPE_FIELD.fullmatch(f) and _clean_decoded(f) for f in fields)
+    return value if ok else ""
+
+
+def safe_identifier(identifier: str) -> str:
+    """The purl or CPE if it fully matches the allow-list grammar, else "". A valid
+    base purl with a tainted qualifier or subpath keeps only the base and its clean
+    parts. Credentials, fetch locations (repository_url/download_url/vcs_url) and
+    secret-named qualifiers never survive; a clean identifier is returned
+    byte-identical."""
+    value = identifier.strip()
+    if len(value) > MAX_INPUT:
+        return ""
+    if value.startswith("pkg:"):
+        return _safe_purl(value)
+    return _safe_cpe(value)

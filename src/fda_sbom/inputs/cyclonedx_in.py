@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from fda_sbom.inputs.errors import UnsupportedFormat
-from fda_sbom.inputs.sanitize import MAX_INPUT, is_url, safe_purl, safe_text
+from fda_sbom.inputs.sanitize import MAX_INPUT, is_url, safe_identifier, scrub
 from fda_sbom.model import Component, Confidence, Hash, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
 
@@ -39,10 +39,16 @@ def _str(value: object) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
-def _text(value: object) -> str | None:
-    # free text from the source (supplier, license, version) may carry URLs with credentials
+def _text(value: object, redacted: set[str], field: str) -> str | None:
+    # free text from the source (supplier, license, version) may carry URLs with
+    # credentials; an alteration beyond whitespace collapse is recorded in `redacted`
     s = _str(value)
-    return safe_text(s) if s else None
+    if not s:
+        return None
+    text, altered = scrub(s)
+    if altered:
+        redacted.add(field)
+    return text or None
 
 
 def _list(value: object) -> list:
@@ -53,10 +59,10 @@ def _dict(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _version(value: object) -> str | None:
+def _version(value: object, redacted: set[str]) -> str | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         value = str(value)  # a bool or any other type falls through to absent
-    version = _text(value)
+    version = _text(value, redacted, "version")
     if version is not None and version.upper() in ("NOASSERTION", "NONE"):
         return None
     return version
@@ -69,7 +75,7 @@ def _scrub(values: list[str | None]) -> tuple[list[str], bool]:
     for raw in values:
         if not raw:
             continue
-        clean = safe_purl(raw)
+        clean = safe_identifier(raw)
         changed = changed or clean != raw.strip()
         if clean:
             out.append(clean)
@@ -79,8 +85,10 @@ def _scrub(values: list[str | None]) -> tuple[list[str], bool]:
 def _build(name: object, version: object, producer: str | None, identifiers: list[str],
            hashes: list[Hash], licenses: list[str], detail: str,
            placeholder: str, malformed: bool = False,
-           identifiers_dropped: bool = False) -> Component:
-    version_s = _version(version)
+           identifiers_dropped: bool = False, redacted: set[str] | None = None,
+           hashes_skipped: bool = False) -> Component:
+    redacted = set() if redacted is None else redacted
+    version_s = _version(version, redacted)
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
     justification = ("malformed entry in source" if malformed
@@ -90,7 +98,11 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
     elif name_s is not None and len(name_s) > MAX_INPUT:
         name_s, justification = None, "name exceeded the length limit and was not imported"
     elif name_s is not None:
-        name_s = safe_text(name_s, MAX_INPUT)  # a no-op unless it embeds a URL or credentials
+        name_s, altered = scrub(name_s, MAX_INPUT)  # unchanged unless it embeds a URL or credentials
+        if not name_s:
+            name_s, justification = None, "name contained no usable text"
+        elif altered:
+            redacted.add("name")
     if name_s is None:
         name_s = placeholder
         unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=justification)
@@ -102,6 +114,15 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
         unknown["producer"] = UnknownInfo(
             reason=Reason.unknown, justification="supplier not stated in the source SBOM"
         )
+    for field in sorted(redacted):
+        unknown[f"{field}_redacted"] = UnknownInfo(
+            reason=Reason.unknown,
+            justification="contained credential-shaped text or exceeded the length limit; "
+                          "value altered")
+    if hashes_skipped:
+        unknown["hashes"] = UnknownInfo(
+            reason=Reason.unknown,
+            justification="a hash had an unknown algorithm or an invalid value and was not imported")
     if identifiers_dropped:
         unknown["identifiers"] = UnknownInfo(
             reason=Reason.unknown,
@@ -156,10 +177,26 @@ def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> lis
     return out
 
 
-def _hash(algorithm: object, value: object) -> Hash | None:
-    if isinstance(algorithm, str) and isinstance(value, str) and algorithm and value:
-        return Hash(algorithm=safe_text(algorithm), value=safe_text(value))
-    return None
+_HASH_ALG = re.compile(
+    r"(MD[2456]|SHA-?(1|224|256|384|512)|SHA3-(224|256|384|512)|BLAKE2[BS]?(-(256|384|512))?"
+    r"|BLAKE3|ADLER32)", re.IGNORECASE)
+_HASH_HEX = re.compile(r"[0-9a-fA-F]{8,256}")
+_HASH_B64 = re.compile(r"[A-Za-z0-9+/_-]{8,350}={0,2}")
+
+
+def _hashes(entries: list, alg_key: str, value_key: str) -> tuple[list[Hash], bool]:
+    """Hashes with a known algorithm and a hex/base64 value; the flag reports any
+    entry that was skipped. Values are validated, never passed through text scrubbing."""
+    out, skipped = [], False
+    for entry in entries:
+        alg, value = _dict(entry).get(alg_key), _dict(entry).get(value_key)
+        if (isinstance(alg, str) and isinstance(value, str)
+                and _HASH_ALG.fullmatch(alg.strip())
+                and (_HASH_HEX.fullmatch(value.strip()) or _HASH_B64.fullmatch(value.strip()))):
+            out.append(Hash(algorithm=alg.strip(), value=value.strip()))
+        else:
+            skipped = True
+    return out, skipped
 
 
 def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
@@ -168,32 +205,32 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     by_ref: dict[str, Component] = {}
     for index, entry in enumerate(_flatten(doc.get("components"))):
         raw = entry or {}
+        redacted: set[str] = set()
         producer = None
         for key in ("supplier", "manufacturer"):
-            producer = _text(_dict(raw.get(key)).get("name"))
+            producer = _text(_dict(raw.get(key)).get("name"), redacted, "producer")
             if producer:
                 break
         if producer is None:
-            producer = _text(raw.get("publisher"))
+            producer = _text(raw.get("publisher"), redacted, "producer")
         identifiers, id_dropped = _scrub([_str(raw.get("purl")), _str(raw.get("cpe"))])
-        hashes = [
-            h for h in (_hash(_dict(h).get("alg"), _dict(h).get("content"))
-                        for h in _list(raw.get("hashes"))) if h
-        ]
+        hashes, hashes_skipped = _hashes(_list(raw.get("hashes")), "alg", "content")
         licenses: list[str] = []
         for lic_entry in _list(raw.get("licenses")):
             lic_entry = _dict(lic_entry)
             lic = lic_entry.get("license")
             value = (
-                _text(_dict(lic).get("id")) or _text(_dict(lic).get("name"))
+                _text(_dict(lic).get("id"), redacted, "licenses")
+                or _text(_dict(lic).get("name"), redacted, "licenses")
                 if lic is not None
-                else _text(lic_entry.get("expression"))
+                else _text(lic_entry.get("expression"), redacted, "licenses")
             )
             if value:
                 licenses.append(value)
         comp = _build(raw.get("name"), raw.get("version"), producer, identifiers,
                       hashes, _dedupe(licenses), detail,
-                      _placeholder(identifiers, detail, index), entry is None, id_dropped)
+                      _placeholder(identifiers, detail, index), entry is None, id_dropped,
+                      redacted, hashes_skipped)
         ref = _str(raw.get("bom-ref"))
         if ref:
             ref_to_id[ref] = identity_key(comp.name, comp.producer, comp.identifiers)
@@ -210,8 +247,8 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     return comps
 
 
-def _spdx_supplier(value: object) -> str | None:
-    s = _text(value)
+def _spdx_supplier(value: object, redacted: set[str]) -> str | None:
+    s = _text(value, redacted, "producer")
     if s is None or s.upper() == "NOASSERTION":
         return None
     for prefix in ("Organization:", "Person:"):
@@ -234,20 +271,19 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
             if ref.get("referenceType") in ("purl", "cpe22Type", "cpe23Type"):
                 locators.append(_str(ref.get("referenceLocator")))
         identifiers, id_dropped = _scrub(locators)
-        hashes = [
-            h for h in (_hash(_dict(h).get("algorithm"), _dict(h).get("checksumValue"))
-                        for h in _list(raw.get("checksums"))) if h
-        ]
+        hashes, hashes_skipped = _hashes(_list(raw.get("checksums")), "algorithm", "checksumValue")
+        redacted: set[str] = set()
         licenses = []
         for key in ("licenseConcluded", "licenseDeclared"):
-            lic = _text(raw.get(key))
+            lic = _text(raw.get(key), redacted, "licenses")
             if lic and lic.upper() not in ("NOASSERTION", "NONE"):
                 licenses.append(lic)
                 break
-        comp = _build(raw.get("name"), raw.get("versionInfo"), _spdx_supplier(raw.get("supplier")),
+        comp = _build(raw.get("name"), raw.get("versionInfo"),
+                      _spdx_supplier(raw.get("supplier"), redacted),
                       _dedupe(identifiers), hashes, licenses, detail,
                       _placeholder(identifiers, detail, index), not isinstance(entry, dict),
-                      id_dropped)
+                      id_dropped, redacted, hashes_skipped)
         comps.append(comp)
         spdx_id = _str(raw.get("SPDXID"))
         if spdx_id:

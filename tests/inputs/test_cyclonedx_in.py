@@ -173,9 +173,10 @@ def test_numeric_version_coerced(tmp_path):
 def test_bad_hash_entries_skipped(tmp_path):
     p = _write(tmp_path, _cdx([{"name": "n", "version": "1", "hashes": [
         {"alg": "SHA-256"}, {"content": "abc"},
-        {"alg": "SHA-1", "content": "def"}]}]))
+        {"alg": "SHA-1", "content": "da39a3ee5e6b4b0d3255bfef95601890afd80709"}]}]))
     (comp,) = parse_sbom(p)
-    assert [(h.algorithm, h.value) for h in comp.hashes] == [("SHA-1", "def")]
+    assert [(h.algorithm, h.value) for h in comp.hashes] == [
+        ("SHA-1", "da39a3ee5e6b4b0d3255bfef95601890afd80709")]
 
 
 def test_malformed_cyclonedx_entry_becomes_placeholder(tmp_path):
@@ -415,3 +416,140 @@ def test_cyclonedx_free_text_with_empty_user_credentials_scrubbed(tmp_path):
     comps = _one(tmp_path, {"name": "a", "supplier": {"name": "Acme :pw@h.example"}})
     _assert_no_secrets(comps)
     assert comps[0].producer == "Acme h.example"
+
+
+# X2: a name that scrubs to nothing is a flagged placeholder, never a rejected file
+
+@pytest.mark.parametrize("name", ["\u202e", "\x00", "\u200b\u200b", ":pw@", "a@:@", "user:pw@"])
+def test_cyclonedx_name_scrubbing_to_empty_becomes_placeholder_and_others_load(tmp_path, name):
+    path = tmp_path / "s.cdx.json"
+    path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+        {"name": name, "version": "1"}, {"name": "ok", "version": "2"}]}))
+    bad, ok = parse_sbom(path)
+    assert bad.name == "unnamed-s-cdx-0"
+    assert bad.unknown_fields["name"].justification == "name contained no usable text"
+    assert ok.name == "ok"
+    _assert_no_secrets([bad])
+
+
+# X3: a rewrite must not expose a second credential
+
+@pytest.mark.parametrize("text", ["x@user:secret@h", "a@user:pw@h", "a:b@c:d@e"])
+def test_cyclonedx_name_with_second_credential_is_scrubbed(tmp_path, text):
+    (c,) = _one(tmp_path, {"name": text})
+    dumped = c.model_dump_json()
+    assert "secret" not in dumped and "pw" not in dumped and "c:d" not in dumped
+
+
+def test_cyclonedx_supplier_with_second_credential_is_scrubbed(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "supplier": {"name": "a@user:pw@h"}})
+    _assert_no_secrets([c])
+
+
+# X1 through parse_sbom
+
+def test_cyclonedx_supplier_credential_at_old_cut_is_not_leaked(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "supplier": {"name": "a" + " " * 2035 + "user:password@host"}})
+    assert "pass" not in c.model_dump_json()
+
+
+# S6 / S7 / allow-list through parse_sbom
+
+@pytest.mark.parametrize("purl", ["pkg:generic/u:pw,@h/a@1", "pkg:generic/user:pw;x@h/a@1",
+                                  "pkg:generic/a://b@1", "pkg:/a@1"])
+def test_cyclonedx_tainted_or_malformed_purl_dropped_and_flagged(tmp_path, purl):
+    (c,) = _one(tmp_path, {"name": "a", "purl": purl})
+    _assert_no_secrets([c])
+    assert c.identifiers == []
+    assert "identifiers" in c.unknown_fields
+
+
+@pytest.mark.parametrize("query", ["token=abc", "apikey=abc", "access_token=abc",
+                                   "x=TOKEN@github.com/org/r", "x=h/x%3Faccess_token%3Dabc"])
+def test_cyclonedx_secret_qualifier_dropped_base_kept(tmp_path, query):
+    (c,) = _one(tmp_path, {"name": "a", "purl": "pkg:generic/a@1?" + query})
+    _assert_no_secrets([c])
+    assert c.identifiers == ["pkg:generic/a@1"]
+    assert "identifiers" in c.unknown_fields
+
+
+def test_cyclonedx_cpe_with_url_dropped_and_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "cpe": "cpe:2.3:a:v:p:1.0:http://u:pw@h/x"})
+    _assert_no_secrets([c])
+    assert c.identifiers == []
+    assert "identifiers" in c.unknown_fields
+
+
+# V: a changed value is never silent
+
+@pytest.mark.parametrize("component, field", [
+    ({"name": "a user:pw@h.example"}, "name_redacted"),
+    ({"name": "a", "supplier": {"name": "Acme user:pw@h.example"}}, "producer_redacted"),
+    ({"name": "a", "licenses": [{"license": {"name": "L user:pw@h.example"}}]}, "licenses_redacted"),
+    ({"name": "a", "version": "1 user:pw@h.example"}, "version_redacted"),
+    ({"name": "a", "supplier": {"name": "w " * 3000}}, "producer_redacted"),
+])
+def test_cyclonedx_altered_field_is_flagged(tmp_path, component, field):
+    (c,) = _one(tmp_path, component)
+    info = c.unknown_fields[field]
+    assert info.reason == Reason.unknown
+    assert info.justification == ("contained credential-shaped text or exceeded the length "
+                                  "limit; value altered")
+
+
+def test_cyclonedx_whitespace_collapse_alone_is_not_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "Acme   Widget", "supplier": {"name": "Acme \n Inc."}})
+    assert c.name == "Acme Widget" and c.producer == "Acme Inc."
+    assert not [k for k in c.unknown_fields if k.endswith("_redacted")]
+
+
+# D: digests are not credentials
+
+def test_cyclonedx_container_reference_name_unchanged_and_unflagged(tmp_path):
+    ref = "registry.local:5000/app@sha256:" + "ab12" * 16
+    (c,) = _one(tmp_path, {"name": ref})
+    assert c.name == ref
+    assert "name_redacted" not in c.unknown_fields
+
+
+def test_cyclonedx_colon_before_at_without_space_is_altered_but_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "Contact:sales@acme.com"})
+    assert c.name == "acme.com"
+    assert "name_redacted" in c.unknown_fields
+
+
+# H: hash values are validated, not scrubbed
+
+def test_cyclonedx_hex_hash_kept(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "hashes": [{"alg": "SHA-256", "content": "ab12" * 16}]})
+    assert [(h.algorithm, h.value) for h in c.hashes] == [("SHA-256", "ab12" * 16)]
+    assert "hashes" not in c.unknown_fields
+
+
+def test_cyclonedx_credential_shaped_hash_dropped_and_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "hashes": [{"alg": "SHA-256", "content": "user:pw@h.example"}]})
+    _assert_no_secrets([c])
+    assert c.hashes == []
+    assert "hashes" in c.unknown_fields
+
+
+def test_cyclonedx_unknown_hash_algorithm_dropped_and_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "hashes": [{"alg": "https://u:pw@h", "content": "ab12" * 16}]})
+    _assert_no_secrets([c])
+    assert c.hashes == []
+    assert "hashes" in c.unknown_fields
+
+
+# total time
+
+def test_cyclonedx_thousands_of_worst_case_components_parse_quickly(tmp_path):
+    worst = "a:" * 1024
+    comp = {"name": worst, "version": worst, "supplier": {"name": worst},
+            "purl": "pkg:generic/" + "a" * 2000, "cpe": worst,
+            "licenses": [{"license": {"name": worst}}]}
+    path = tmp_path / "big.cdx.json"
+    path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [comp] * 5000}))
+    start = time.monotonic()
+    comps = parse_sbom(path)
+    assert time.monotonic() - start < 10.0
+    assert len(comps) == 5000
