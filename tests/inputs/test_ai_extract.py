@@ -112,8 +112,8 @@ def test_invented_version_becomes_unknown_with_warning():
     comps, warnings = run([{"name": "zlib", "version": "9.9.9", "producer": None}])
     c = comps[0]
     assert c.version == "unknown" and "version" in c.unknown_fields
-    assert warnings == ["1 version the model returned was not found in the document "
-                        "and was set to unknown"]
+    assert warnings == ["the version the model returned for component 'zlib' was not found "
+                        "in the document and was set to unknown"]
 
 
 def test_missing_version_is_unknown_without_invention_warning():
@@ -341,6 +341,7 @@ def test_word_boundary_rejects_substring_matches(name, version):
         assert comps == [] and "discarded" in warnings[0]
     else:
         assert comps[0].version == "unknown" and "set to unknown" in warnings[0]
+        assert "'firmware'" in warnings[0]
 
 
 def test_short_name_kept_only_as_case_exact_token():
@@ -444,3 +445,37 @@ def test_xlsx_high_ratio_refused(tmp_path):
         z.writestr("xl/worksheets/sheet1.xml", b"\0" * (5 * 1024 * 1024))
     with pytest.raises(UnsupportedFormat, match="ratio"):
         read_document(f)
+
+
+# ------------------------------------------------------------- fix round 2
+@pytest.mark.parametrize("name,doc_text,model_version,expected", [
+    ("SQLite", "SQLite v3.45.1", "3.45.1", "3.45.1"),
+    ("FreeRTOS", "FreeRTOS V10.4.3", "10.4.3", "10.4.3"),
+    ("zlib", "zlib 1.2.11", "v1.2.11", "v1.2.11"),
+])
+def test_leading_v_does_not_defeat_version_match(name, doc_text, model_version, expected):
+    comps, warnings = run([{"name": name, "version": model_version, "producer": None}],
+                          text=doc_text)
+    assert comps[0].version == expected and warnings == []
+    assert "version" not in comps[0].unknown_fields
+
+
+@pytest.mark.parametrize("version,doc_text", [("1.1", "lib 11.1"), ("2.1", "lib 2.10"),
+                                              ("1.1", "lib v11.1")])
+def test_v_prefix_rule_keeps_digit_boundaries(version, doc_text):
+    comps, _ = run([{"name": "lib", "version": version, "producer": None}], text=doc_text)
+    assert comps[0].version == "unknown"
+
+
+@pytest.mark.parametrize("value", ["ersion", "ista"])
+def test_v_prefix_not_allowed_before_non_digit(value):
+    comps, _ = run([{"name": "lib", "version": value, "producer": None}],
+                   text="lib version vista")
+    assert comps[0].version == "unknown"
+
+
+def test_version_warnings_capped_with_summary():
+    items = [{"name": "zlib", "version": "9.9.9", "producer": None}] * 60
+    _, warnings = run(items)
+    assert len(warnings) == 51
+    assert warnings[-1].startswith("10 more versions")

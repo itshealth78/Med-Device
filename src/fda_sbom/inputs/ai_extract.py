@@ -20,6 +20,7 @@ MAX_UNZIPPED_BYTES = 50 * 1024 * 1024  # zip bomb guards for .xlsx
 MAX_XML_PART_BYTES = 20 * 1024 * 1024  # xl/sharedStrings.xml and xl/styles.xml, each
 MAX_RATIO = 100
 NEAR_CHARS = 200  # a version counts as next to its component within this many characters
+MAX_VERSION_WARNINGS = 50
 SHORT_NAME = 3  # shorter names must match as a whole token, case preserved
 MAX_CELLS = 200_000
 MAX_SHEETS = 50
@@ -184,7 +185,8 @@ def extract_components_with_warnings(
     detail = safe_text(source_name) or "document"
     stem = re.sub(r"[^a-z0-9]+", "-", Path(source_name).stem.lower()).strip("-") or "document"
     components: list[Component] = []
-    counts = dict(empty=0, name=0, version=0, producer=0, nameless=0)
+    counts = dict(empty=0, name=0, producer=0, nameless=0)
+    version_warnings: list[str] = []
     for index, item in enumerate(items):
         name_raw = (item.get("name") or "").strip()
         version_raw = (item.get("version") or "").strip()
@@ -195,27 +197,30 @@ def extract_components_with_warnings(
         if name_raw and not docs.has_name(name_raw):
             counts["name"] += 1
             continue
-        version_ok = bool(version_raw) and docs.has(version_raw)
+        version_ok = bool(version_raw) and docs.has_version(version_raw)
+        version_failed = False
         producer_ok = bool(producer_raw) and docs.has(producer_raw)
         if not name_raw and not (version_ok or producer_ok):
             counts["nameless"] += 1
             continue
         if version_raw and not version_ok:
-            counts["version"] += 1
+            version_failed = True
         if producer_raw and not producer_ok:
             counts["producer"] += 1
         far = bool(name_raw and version_ok and not docs.near(name_raw, version_raw))
-        components.append(_component(name_raw, version_raw if version_ok else "",
-                                     producer_raw if producer_ok else "", far,
-                                     detail, stem, index))
+        comp = _component(name_raw, version_raw if version_ok else "",
+                          producer_raw if producer_ok else "", far, detail, stem, index)
+        components.append(comp)
+        if version_failed:  # the sanitized component name is safe to name in the warning
+            version_warnings.append(f"the version the model returned for component "
+                                    f"{comp.name!r} was not found in the document and was "
+                                    "set to unknown")
     for key, text_ in (
             ("empty", "{n} item{s} with no name, version or producer {were} skipped"),
             ("name", "{n} component{s} the model returned {was} not found in the document "
                      "and {were} discarded"),
             ("nameless", "{n} item{s} without a name and without a version or producer found "
                          "in the document {were} discarded"),
-            ("version", "{n} version{s} the model returned {was} not found in the document "
-                        "and {were} set to unknown"),
             ("producer", "{n} producer{s} the model returned {was} not found in the document "
                          "and {were} set to unknown")):
         n = counts[key]
@@ -223,6 +228,10 @@ def extract_components_with_warnings(
             one = n == 1
             warnings.append(text_.format(n=n, s="" if one else "s", was="was" if one else "were",
                                          were="was" if one else "were"))
+    warnings += version_warnings[:MAX_VERSION_WARNINGS]
+    if len(version_warnings) > MAX_VERSION_WARNINGS:
+        warnings.append(f"{len(version_warnings) - MAX_VERSION_WARNINGS} more versions the "
+                        "model returned were not found in the document and were set to unknown")
     return components, warnings
 
 
@@ -231,10 +240,17 @@ def _norm(text: str, fold: bool = True) -> str:
     return text.casefold() if fold else text
 
 
-def _bounded(value: str, short: bool = False) -> re.Pattern:
+def _bounded(value: str, short: bool = False, version: bool = False) -> re.Pattern:
     # whole-word match: not inside a longer word or number ("go" in "going", "1.1" in "11.1")
     after = r"(?![\w+#]|\.\d)" if short else r"(?!\w|\.\d)"
-    return re.compile(r"(?<![\w.])" + re.escape(value) + after)
+    # a version may be written with a leading "v" in the document ("v3.45.1"), never before
+    # a non-digit value ("version", "vista")
+    prefix = "v?" if version and value[:1].isdigit() else ""
+    return re.compile(r"(?<![\w.])" + prefix + re.escape(value) + after)
+
+
+def _version_norm(version: str) -> str:
+    return re.sub(r"^v(?=\d)", "", _norm(version))
 
 
 class _Doc:
@@ -250,6 +266,9 @@ class _Doc:
     def has(self, value: str) -> bool:
         return bool(_bounded(_norm(value)).search(self.folded))
 
+    def has_version(self, version: str) -> bool:
+        return bool(_bounded(_version_norm(version), version=True).search(self.folded))
+
     def has_name(self, name: str) -> bool:
         if len(_norm(name)) < SHORT_NAME:
             return bool(_bounded(_norm(name, fold=False), short=True).search(self.exact))
@@ -258,7 +277,7 @@ class _Doc:
     def near(self, name: str, version: str) -> bool:
         """True when the version follows an occurrence of the name within NEAR_CHARS
         (also true when the name has no whole-word occurrence to measure from)."""
-        pattern = _bounded(_norm(version))
+        pattern = _bounded(_version_norm(version), version=True)
         ends = [m.end() for _, m in zip(range(1000), _bounded(_norm(name)).finditer(self.folded))]
         if not ends:
             return True
