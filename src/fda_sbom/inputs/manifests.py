@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.inputs.sanitize import safe_text
 from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
 
@@ -65,10 +66,21 @@ def _str(value: object) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+# registry names and versions only: anything else (a URL, userinfo) is never
+# allowed to become a component name or purl
+_NAME = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+!~-]*$")
+
+
 def _build(ecosystem: str, name: object, version: str | None, version_note: str,
            detail: str, index: int, name_note: str = MALFORMED) -> Component:
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
+    if name_s is not None and not _NAME.match(name_s):
+        name_s = None
+    if version is not None and not _VERSION.match(version):
+        version_note = f"version not a plain version string ({safe_text(version)})"
+        version = None
     if name_s is None:
         unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=name_note)
     if version is None:
@@ -127,7 +139,7 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
             # the included file's components are unknown unless it is uploaded too
             target = include.group(1) or "(unnamed)"
             out.append((_build("pypi", None, None, "version not stated in the source", detail,
-                               len(out), f"included file {target} not part of this upload"), []))
+                               len(out), f"included file {safe_text(target)} not part of this upload"), []))
             continue
         if _OPTION.match(line):
             continue  # pure configuration options are not components
@@ -138,7 +150,7 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
             out.append((_flagged("pypi", detail, len(out)), []))
             continue
         pin = _PIN.match(rest)
-        note = f"version not pinned in manifest (specifier: {rest})" if rest else (
+        note = f"version not pinned in manifest (specifier: {safe_text(rest)})" if rest else (
             "version not pinned in manifest (no version specified)")
         out.append((_build("pypi", match.group(1), pin.group(1) if pin else None,
                            note, detail, len(out)), []))

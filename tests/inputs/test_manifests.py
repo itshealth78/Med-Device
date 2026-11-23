@@ -339,3 +339,81 @@ def test_missing_file_raises(tmp_path):
 @pytest.mark.parametrize("name", ["requirements.txt", "package-lock.json", "Cargo.lock"])
 def test_empty_file_returns_empty_list(tmp_path, name):
     assert parse_manifest(_write(tmp_path, name, "")) == []
+
+
+# secrets in source text must never reach a component
+
+def _assert_no_secrets(components):
+    dumped = "".join(c.model_dump_json() for c in components)
+    for secret in ("token", "pw", "user:"):
+        assert secret not in dumped
+
+
+def test_requirements_include_with_credentialed_url_is_sanitized(tmp_path):
+    comps = _req(tmp_path, "-r https://user:pw@host.example/dir/reqs.txt?token=abc\n")
+    _assert_no_secrets(comps)
+    assert comps[0].unknown_fields["name"].justification == (
+        "included file https://host.example/.../reqs.txt not part of this upload")
+
+
+def test_requirements_plain_include_keeps_file_name(tmp_path):
+    (c,) = _req(tmp_path, "-r base.txt\n")
+    assert c.unknown_fields["name"].justification == "included file base.txt not part of this upload"
+
+
+def test_requirements_include_path_reduced_to_basename(tmp_path):
+    (c,) = _req(tmp_path, "-r ../secret-dir/base.txt\n")
+    assert c.unknown_fields["name"].justification == "included file base.txt not part of this upload"
+
+
+def test_requirements_include_control_characters_removed(tmp_path):
+    (c,) = _req(tmp_path, "-r ba\x07se\x1b.txt\n")
+    assert c.unknown_fields["name"].justification == "included file base.txt not part of this upload"
+
+
+def test_requirements_include_target_truncated(tmp_path):
+    (c,) = _req(tmp_path, "-r " + "a" * 5000 + ".txt\n")
+    justification = c.unknown_fields["name"].justification
+    assert len(justification) < 300
+    assert "…" in justification
+
+
+def test_requirements_include_scp_style_target_drops_user(tmp_path):
+    (c,) = _req(tmp_path, "-r git@github.com:org/repo.git\n")
+    assert c.unknown_fields["name"].justification == (
+        "included file github.com:repo.git not part of this upload")
+
+
+def test_requirements_editable_vcs_url_does_not_leak_credentials(tmp_path):
+    comps = _req(tmp_path, "-e git+https://user:pw@host.example/x.git\n")
+    _assert_no_secrets(comps)
+    assert comps[0].name == "unnamed-requirements-0"
+
+
+def test_requirements_bare_vcs_url_does_not_leak_credentials(tmp_path):
+    comps = _req(tmp_path, "git+https://user:pw@host.example/x.git?token=abc\n")
+    _assert_no_secrets(comps)
+    assert comps[0].name == "unnamed-requirements-0"
+
+
+def test_requirements_direct_reference_url_sanitized_in_version_note(tmp_path):
+    comps = _req(tmp_path, "pkg @ https://user:pw@host.example/p.whl?token=abc\n")
+    _assert_no_secrets(comps)
+    assert comps[0].name == "pkg"
+    assert comps[0].unknown_fields["version"].justification == (
+        "version not pinned in manifest (specifier: @ https://host.example/.../p.whl)")
+
+
+def test_package_lock_url_version_does_not_leak_credentials(tmp_path):
+    comps = _lock(tmp_path, {"lockfileVersion": 1, "dependencies": {
+        "a": {"version": "git+https://user:pw@host.example/a.git#sha?token=abc"}}})
+    _assert_no_secrets(comps)
+    assert comps[0].version == "unknown"
+
+
+def test_package_lock_url_name_never_becomes_a_name(tmp_path):
+    comps = _lock(tmp_path, {"lockfileVersion": 3, "packages": {
+        "node_modules/x": {"name": "https://user:pw@host.example/a", "version": "1"}}})
+    _assert_no_secrets(comps)
+    assert comps[0].name == "unnamed-package-lock-0"
+    assert comps[0].identifiers == []

@@ -238,3 +238,13 @@ def test_non_list_dependencies_and_relationships_do_not_crash(tmp_path):
                                         "packages": [{"name": "a", "versionInfo": "1"}]},
                              "s.spdx.json"))
     assert [c.name for c in spdx] == ["a"]
+
+
+def test_cyclonedx_justifications_do_not_echo_source_text(tmp_path):
+    path = tmp_path / "s.cdx.json"
+    path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+        {"name": "https://user:pw@host.example/x?token=abc", "version": 1.0}, "nope"]}))
+    for comp in parse_sbom(path):
+        for info in comp.unknown_fields.values():
+            assert "pw" not in info.justification
+            assert "token" not in info.justification
