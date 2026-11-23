@@ -132,7 +132,6 @@ def test_safe_identifier_valid_identifiers_byte_identical(identifier):
 
 
 @pytest.mark.parametrize("identifier", [
-    "pkg:npm/@types/node@1.2.3",          # raw @ in the namespace
     "pkg:generic/a:b/c@1",                # raw : in the namespace
     "pkg:generic/a:b@1",                  # raw : in the name
     "pkg:generic/user:pw@h/a@1",
@@ -195,3 +194,47 @@ def test_safe_identifier_drops_tainted_subpath_keeps_base(subpath):
 
 def test_safe_identifier_text_after_hash_is_subpath_even_with_query_text():
     assert safe_identifier("pkg:generic/a@1#frag?repository_url=https://u:pw@h/") == "pkg:generic/a@1"
+
+
+# C1: raw (unencoded) npm scope
+
+def test_safe_identifier_keeps_raw_npm_scope_byte_identical():
+    assert safe_identifier("pkg:npm/@types/node@20.1.0") == "pkg:npm/@types/node@20.1.0"
+
+
+@pytest.mark.parametrize("identifier", [
+    "pkg:npm/@types/node@@1",             # second @ after the scope
+    "pkg:npm/foo@bar@1",
+    "pkg:generic/@x/y@1",                 # leading @ outside npm
+])
+def test_safe_identifier_still_rejects_other_at_signs(identifier):
+    assert safe_identifier(identifier) == ""
+
+
+# C2: credential split across purl name and version
+
+@pytest.mark.parametrize("identifier", [
+    "pkg:generic/user%3Apw@host.com",
+    "pkg:generic/user%3Apw%40host.com@1",
+])
+def test_safe_identifier_credential_split_across_purl_name_and_version_dropped(identifier):
+    assert safe_identifier(identifier) == ""
+
+
+# C3: credential split across CPE fields
+
+@pytest.mark.parametrize("identifier", [
+    "cpe:2.3:a:user:pw%40evil.com:*:*:*:*:*:*:*:*",
+    "cpe:/a:user:pw%40h",
+    "cpe:2.3:a:user\\:pw%40evil.com:x:-:-:-:-:-:-:-",
+])
+def test_safe_identifier_credential_split_across_cpe_fields_dropped(identifier):
+    assert safe_identifier(identifier) == ""
+
+
+@pytest.mark.parametrize("identifier", [
+    "cpe:2.3:a:vendor:prod:1.0:*:*:*:*:*:*:*",
+    "cpe:/a:vendor:prod:1.0",
+])
+def test_safe_identifier_benign_cpe_kept(identifier):
+    assert safe_identifier(identifier) == identifier

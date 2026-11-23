@@ -104,7 +104,16 @@ def scrub(value: str, limit: int = 200) -> tuple[str, bool]:
     basename, credential-shaped tokens lose their userinfo (or are dropped)."""
     printable = value if value.isprintable() else "".join(
         ch for ch in value if ch.isprintable() or ch.isspace())
-    text = " ".join(t for t in map(_clean_token, printable.split()) if t)
+    parts: list[str] = []
+    size = 0
+    for tok in printable.split():
+        cleaned = _clean_token(tok)
+        if cleaned:
+            parts.append(cleaned)
+            size += len(cleaned) + 1
+            if size - 1 > limit:  # the cleaned prefix already overflows; the rest is cut anyway
+                break
+    text = " ".join(parts)
     if len(text) > limit:
         head = text[: limit - 1]
         text = (head.rsplit(" ", 1)[0] if " " in head else "") + "…"
@@ -162,9 +171,13 @@ def _safe_purl(value: str) -> str:
     head, hash_sep, subpath = value.partition("#")  # all text after the first "#" is subpath
     path, query_sep, query = head.partition("?")
     ptype, slash, rest = path[4:].partition("/")
-    if not _PURL_TYPE.fullmatch(ptype) or not slash or rest.count("@") > 1:
+    # an unencoded npm scope (@types/node) is common; validate it in its encoded form
+    check = "%40" + rest[1:] if ptype == "npm" and rest.startswith("@") else rest
+    if not _PURL_TYPE.fullmatch(ptype) or not slash or check.count("@") > 1:
         return ""
-    name_part, at, version = rest.partition("@")
+    if not _clean_decoded(check):  # a credential can be split across name and version
+        return ""
+    name_part, at, version = check.partition("@")
     if not _valid_segments(name_part):
         return ""
     if at and not (_PURL_VERSION.fullmatch(version) and _clean_decoded(version)):
@@ -197,6 +210,7 @@ def _safe_cpe(value: str) -> str:
     else:
         return ""
     ok = ok and all(_CPE_FIELD.fullmatch(f) and _clean_decoded(f) for f in fields)
+    ok = ok and _clean_decoded(value[8:] if value.startswith("cpe:2.3:") else value[5:])  # split across fields
     return value if ok else ""
 
 
