@@ -723,3 +723,19 @@ def test_permission_retry_does_not_chmod_through_a_symlink(store, job, tmp_path)
         assert stat.S_IMODE(outside.stat().st_mode) == 0o500
     finally:
         outside.chmod(0o700)
+
+
+def test_delete_job_removes_a_tree_deeper_than_the_recursion_and_descriptor_limits(store, job):
+    blocked = _job_dir(store, job) / "work" / "blocked"
+    blocked.mkdir()
+    fd = os.open(blocked, os.O_RDONLY | os.O_DIRECTORY)
+    for _ in range(1200):  # fd-relative, so building it never hits PATH_MAX
+        os.mkdir("d", 0o700, dir_fd=fd)
+        child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    os.close(os.open("f", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+    os.close(fd)
+    blocked.chmod(0o000)
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()

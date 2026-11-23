@@ -32,6 +32,8 @@ _HEADER_KINDS = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
 MAX_EXT_HEADER = 64 * 1024  # one PAX / GNU long-name header
 MAX_HEADER_BYTES = 1024 * 1024  # all of them together, plus HEADER_ALLOWANCE per entry
 HEADER_ALLOWANCE = 1024  # a legitimate entry's own extended header (GNU tar --format=posix) fits
+MAX_HEADER_CEILING = 8 * 1024 * 1024  # hard ceiling whatever max_header_bytes says
+MAX_GLOBAL_HEADERS = 1024  # all global PAX ("g") payloads together: every later member pays for them
 ENTRY_OVERHEAD = 2048  # stream bytes per entry beyond its data: headers and padding
 
 
@@ -41,6 +43,7 @@ class _HeaderBudget:
     def __init__(self, cap: int):
         self.cap = cap
         self.used = 0
+        self.global_used = 0
         self.entries = lambda: 0  # replaced by the sink's entry counter
 
 
@@ -56,18 +59,34 @@ def _checked_tarinfo(budget: _HeaderBudget) -> type[tarfile.TarInfo]:
             try:
                 return super().fromtarfile(tf)
             except tarfile.EOFHeaderError:
-                raise  # tarfile's own end-of-archive marker
+                # One zero block is not an end marker by itself: only an empty or all-NUL
+                # block after it makes this the real end of the archive.
+                rest = tf.fileobj.read(tarfile.BLOCKSIZE)
+                if rest.count(b"\0") != len(rest):
+                    raise UnsafeArchive(UNREADABLE) from None
+                raise
             except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError, tarfile.EmptyHeaderError):
                 # tarfile would treat these after the first member as "end of archive"
                 raise UnsafeArchive(UNREADABLE) from None
+
+        def _sparse(self, *args, **kwargs):
+            # PAX sparse maps are read (and grown in memory) before the member is returned
+            raise UnsafeArchive(BAD_TYPE)
+
+        _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _sparse
 
         def _proc_member(self, tf):
             if self.type == tarfile.GNUTYPE_SPARSE:
                 raise UnsafeArchive(BAD_TYPE)
             if self.type in _HEADER_KINDS:
                 budget.used += self.size
-                if self.size > MAX_EXT_HEADER or budget.used > budget.cap + HEADER_ALLOWANCE * budget.entries():
+                allowed = min(budget.cap + HEADER_ALLOWANCE * budget.entries(), MAX_HEADER_CEILING)
+                if self.size > MAX_EXT_HEADER or budget.used > allowed:
                     raise UnsafeArchive(LIMIT)
+                if self.type == tarfile.XGLTYPE:
+                    budget.global_used += self.size
+                    if budget.global_used > MAX_GLOBAL_HEADERS:
+                        raise UnsafeArchive(LIMIT)
             return super()._proc_member(tf)
 
     return CheckedTarInfo
@@ -97,7 +116,8 @@ class _TarStream:
 def _normalize(raw: str, is_dir: bool) -> PurePosixPath | None:
     """The member name as a safe relative path, or UnsafeArchive. "." and "./" (a root
     directory entry) give None. Backslash counts as a separator."""
-    if not raw or any(unicodedata.category(ch) == "Cc" for ch in raw):
+    # Cc: control characters. Cs: lone surrogates, i.e. names that are not valid UTF-8
+    if not raw or any(unicodedata.category(ch) in ("Cc", "Cs") for ch in raw):
         raise UnsafeArchive(BAD_NAME)
     name = raw.replace("\\", "/")
     parts = name.split("/")

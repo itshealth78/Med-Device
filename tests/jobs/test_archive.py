@@ -676,3 +676,157 @@ def test_fifo_as_archive_path_is_refused_without_hanging(tmp_path, area):
     worker.join(5)
     assert not worker.is_alive()
     assert outcome == ["archive unreadable or unsupported"]
+
+
+# ------------------------------ round 3: sparse maps, global headers, end markers, names
+
+def _record(key: bytes, value: bytes) -> bytes:
+    body = b" " + key + b"=" + value + b"\n"
+    length = len(body) + 1
+    while len(b"%d" % length) + len(body) != length:
+        length = len(b"%d" % length) + len(body)
+    return b"%d" % length + body
+
+
+def _pax(kind: bytes, name: bytes, payload: bytes) -> bytes:
+    return _tar_header(name, kind, len(payload)) + _pad(payload)
+
+
+def _tar(path: Path, *chunks: bytes, gz: bool = True) -> Path:
+    if gz:
+        return _write_tgz(path, chunks)
+    path.write_bytes(b"".join(chunks))
+    return path
+
+
+def _assert_rejected(archive: Path, dest: Path, message: str, seconds: float = 5, **limits):
+    import time
+    import tracemalloc
+    tracemalloc.start()
+    started = time.perf_counter()
+    with pytest.raises(UnsafeArchive) as err:
+        extract_archive(archive, dest, **limits)
+    elapsed = time.perf_counter() - started
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert str(err.value) == message
+    assert elapsed < seconds
+    assert peak < 200 * 1024 * 1024
+    assert not dest.exists()
+
+
+def test_pax_sparse_1_0_map_bomb_is_refused_before_the_map_is_read(tmp_path, area):
+    entries = 20_000_000
+    first = b"%d\n" % entries
+    map_size = len(first) + 2 * entries  # about 40 MB of "0\n" lines (tiny once compressed)
+
+    def chunks():
+        yield _pax(b"x", b"pax", _record(b"GNU.sparse.major", b"1") + _record(b"GNU.sparse.minor", b"0")
+                   + _record(b"GNU.sparse.name", b"a") + _record(b"GNU.sparse.realsize", b"1"))
+        yield _tar_header(b"a", b"0", map_size)
+        yield first
+        for _ in range(map_size // 2000):
+            yield b"0\n" * 1000
+
+    archive = _write_tgz(tmp_path / "a.tgz", chunks())
+    assert archive.stat().st_size < 1_000_000
+    _assert_rejected(archive, area / "dest", "archive member type not allowed", seconds=1)
+
+
+@pytest.mark.parametrize("records", [
+    [(b"GNU.sparse.size", b"10"), (b"GNU.sparse.numblocks", b"1"), (b"GNU.sparse.offset", b"0"),
+     (b"GNU.sparse.numbytes", b"1")],  # 0.0
+    [(b"GNU.sparse.map", b"0,1")],  # 0.1
+])
+def test_pax_sparse_0_x_is_refused(tmp_path, area, records):
+    archive = _tar(tmp_path / "a.tgz", _pax(b"x", b"pax", b"".join(_record(k, v) for k, v in records)),
+                   _tar_header(b"a", b"0", 1), _pad(b"x"), b"\0" * 1024)
+    _assert_rejected(archive, area / "dest", "archive member type not allowed")
+
+
+def test_old_gnu_sparse_header_is_refused(tmp_path, area):
+    archive = _tar(tmp_path / "a.tgz", _tar_header(b"a", b"S", 1), _pad(b"x"), b"\0" * 1024)
+    _assert_rejected(archive, area / "dest", "archive member type not allowed")
+
+
+def test_global_pax_header_of_64_kib_distinct_keys_with_20000_directories_is_refused(tmp_path, area):
+    payload = b""
+    i = 0
+    while len(payload) < 64_000:
+        payload += _record(b"k%d" % i, b"")
+        i += 1
+    dirs = (_tar_header(b"d%d/" % n, b"5", 0) for n in range(20_000))
+    archive = _write_tgz(tmp_path / "a.tgz", [_pax(b"g", b"g", payload), *dirs, b"\0" * 1024])
+    _assert_rejected(archive, area / "dest", "archive limit exceeded")
+
+
+def test_sixteen_large_global_pax_headers_are_refused(tmp_path, area):
+    payload = b"".join(_record(b"k%d" % i, b"") for i in range(8000))[:60_000]
+    payload = payload[:payload.rfind(b"\n") + 1]
+    archive = _write_tgz(tmp_path / "a.tgz", [*(_pax(b"g", b"g", payload) for _ in range(16)),
+                                              _tar_header(b"a", b"0", 0), b"\0" * 1024])
+    _assert_rejected(archive, area / "dest", "archive limit exceeded")
+
+
+def test_git_archive_style_global_header_is_accepted(tmp_path, area):
+    comment = _record(b"comment", b"0123456789abcdef0123456789abcdef01234567")
+    assert len(comment) == 52
+    archive = _tar(tmp_path / "a.tgz", _pax(b"g", b"pax_global_header", comment),
+                   _tar_header(b"a.txt", b"0", 1), _pad(b"x"), b"\0" * 1024)
+    assert extract_archive(archive, area / "dest") == [Path("a.txt")]
+    assert (area / "dest" / "a.txt").read_bytes() == b"x"
+
+
+def test_global_header_total_just_over_1_kib_is_refused(tmp_path, area):
+    ok = _record(b"comment", b"x" * 1000)
+    assert len(ok) <= 1024
+    archive = _tar(tmp_path / "ok.tgz", _pax(b"g", b"g", ok), _tar_header(b"a", b"0", 0), b"\0" * 1024)
+    assert extract_archive(archive, area / "ok") == [Path("a")]
+    archive = _tar(tmp_path / "two.tgz", _pax(b"g", b"g", ok), _pax(b"g", b"g", _record(b"c", b"x" * 100)),
+                   _tar_header(b"a", b"0", 0), b"\0" * 1024)
+    with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+        extract_archive(archive, area / "two")
+
+
+def test_a_lone_zero_block_cannot_hide_the_members_after_it(tmp_path, area):
+    archive = _tar(tmp_path / "a.tar", _tar_header(b"a.txt", b"0", 1), _pad(b"x"), b"\0" * 512,
+                   _tar_header(b"hidden.txt", b"0", 1), _pad(b"y"), b"\0" * 1024, gz=False)
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+@pytest.mark.parametrize("trailer", [b"\0" * 1024, b"\0" * 10240, b"\0" * 512])
+def test_proper_end_markers_are_accepted(tmp_path, area, trailer):
+    archive = _tar(tmp_path / "a.tar", _tar_header(b"a.txt", b"0", 1), _pad(b"x"), trailer, gz=False)
+    assert extract_archive(archive, area / "dest") == [Path("a.txt")]
+
+
+def test_synthetic_pax_headers_beyond_the_8_mib_ceiling_are_refused(tmp_path, area):
+    payload = _record(b"c", b"x" * 900) * 60  # 55 KB of few, large records: cheap to parse
+    head = _tar_header(b"pax", b"x", len(payload)) + _pad(payload)
+    archive = _write_tgz(tmp_path / "a.tgz", (head + _tar_header(b"f%d" % i, b"0", 0) for i in range(200)))
+    _assert_rejected(archive, area / "dest", "archive limit exceeded", max_header_bytes=64 * 1024 * 1024)
+
+
+def test_tar_member_name_that_is_not_utf8_is_rejected(tmp_path, area):
+    path = tmp_path / "a.tar"
+    with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as tf:
+        info = tarfile.TarInfo("caf\udce9\udcff.txt")  # the bytes caf\xe9\xff.txt as tarfile decodes them
+        info.size = 1
+        tf.addfile(info, io.BytesIO(b"x"))
+    assert b"caf\xe9\xff.txt" in path.read_bytes()
+    with pytest.raises(UnsafeArchive, match="archive member name rejected"):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_zip_member_name_that_is_not_utf8_is_rejected(tmp_path, area):
+    path = build(tmp_path / "a.zip", "zip", [("file", "abcd", b"x")])
+    raw = bytearray(path.read_bytes().replace(b"abcd", b"ab\xe9\xff"))
+    for magic, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        raw[raw.index(magic) + offset + 1] |= 0x08  # general purpose bit 11: names are UTF-8
+    path.write_bytes(bytes(raw))
+    with pytest.raises(UnsafeArchive):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()

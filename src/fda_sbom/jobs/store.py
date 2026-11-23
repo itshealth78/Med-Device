@@ -148,28 +148,61 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
-def _unlock_dirs(name: str | Path, dir_fd: int | None = None) -> None:
-    """Give every real directory under `name` owner rwx so it can be listed and emptied.
-    Directories are opened O_PATH|O_NOFOLLOW (works even at mode 000) and changed through
-    that descriptor, so a path swapped for a symlink is refused, never chmod'ed."""
+def _unlock_dirs(root: Path) -> None:
+    """Give every real directory under `root` owner rwx so it can be listed and emptied.
+    Each directory is opened O_PATH|O_NOFOLLOW (works at mode 000, refuses symlinks) and
+    changed through that descriptor, so a path swapped for a symlink is never chmod'ed.
+    Iterative with ONE open descriptor at a time: depth is limited by neither the recursion
+    limit nor the descriptor limit. Going back up reopens ".", checked by device and inode."""
+    flags = os.O_DIRECTORY | os.O_CLOEXEC
+
+    def enter(name, dir_fd):
+        """chmod the directory `name`, return (listing fd, its (dev, ino), child names)."""
+        pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | flags, dir_fd=dir_fd)
+        try:
+            os.chmod(f"/proc/self/fd/{pfd}", 0o700)
+            fd = os.open(".", os.O_RDONLY | flags, dir_fd=pfd)
+        finally:
+            os.close(pfd)
+        try:
+            st = os.fstat(fd)
+            with os.scandir(fd) as entries:
+                names = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            os.close(fd)
+            raise
+        return fd, (st.st_dev, st.st_ino), names
+
     try:
-        pfd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        fd, ident, names = enter(root, None)
     except OSError:
         return  # a symlink, a file, or gone
+    levels = [(ident, names)]
     try:
-        os.chmod(f"/proc/self/fd/{pfd}", 0o700)
-        lfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pfd)
+        while levels:
+            ident, names = levels[-1]
+            if names:
+                try:
+                    child_fd, child_ident, child_names = enter(names.pop(), fd)
+                except OSError:
+                    continue  # the retry reports it if it still blocks removal
+                os.close(fd)
+                fd = child_fd
+                levels.append((child_ident, child_names))
+                continue
+            levels.pop()
+            if not levels:
+                break
+            parent = os.open("..", os.O_RDONLY | flags, dir_fd=fd)
+            os.close(fd)
+            fd = parent
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != levels[-1][0]:
+                return  # the tree changed under us: stop rather than guess
     except OSError:
-        return  # the retry reports it if it still blocks removal
+        pass
     finally:
-        os.close(pfd)
-    try:
-        with os.scandir(lfd) as entries:
-            children = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
-        for child in children:
-            _unlock_dirs(child, lfd)
-    finally:
-        os.close(lfd)
+        os.close(fd)
 
 
 def _remove_tree(path: Path) -> None:
