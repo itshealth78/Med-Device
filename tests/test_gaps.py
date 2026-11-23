@@ -1,3 +1,4 @@
+import ast
 import re
 import time
 from datetime import date, datetime
@@ -71,7 +72,8 @@ def test_missing_identifier_gap():
 
 def test_no_support_info_gap():
     gaps = run(clean(support_level=SupportLevel.unknown))
-    assert kinds(gaps) == ["missing_support"]
+    assert [(g.kind, g.field) for g in gaps] == [
+        ("missing_support", "end_of_support"), ("missing_support", "support_level")]
 
 
 def test_failed_lookup_is_gap_not_clean():
@@ -185,11 +187,6 @@ def test_redacted_value():
         ("redacted_value", "licenses"), ("redacted_value", "name")]
 
 
-def test_identifier_dropped_replaces_missing_identifier():
-    gaps = run(clean(identifiers=[], unknown_fields={"identifiers": info()}))
-    assert kinds(gaps) == ["identifier_dropped"]
-
-
 def test_hash_dropped():
     assert kinds(run(clean(unknown_fields={"hashes": info()}))) == ["hash_dropped"]
 
@@ -220,8 +217,8 @@ def test_many_issues_one_gap_per_hole():
     gaps = run(c)
     assert kinds(gaps) == [
         "missing_version", "missing_identifier", "missing_producer", "missing_origin",
-        "missing_support", "vuln_lookup_unavailable", "ai_unconfirmed"]
-    assert len({g.key for g in gaps}) == len(gaps) == 7
+        "missing_support", "missing_support", "vuln_lookup_unavailable", "ai_unconfirmed"]
+    assert len({g.key for g in gaps}) == len(gaps) == 8
 
 
 def test_keys_unique_and_format():
@@ -278,17 +275,182 @@ def test_no_provenance_is_not_verified():
     assert summarize(d, analyze(d, [], [], today=TODAY)).verified == 0
 
 
+_ALIASES = re.compile(r"unknown|unk|flags")
+
+
+def _name(node) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _is_flags(node) -> bool:
+    return bool(_ALIASES.search(_name(node)))
+
+
+def scan_unknown_keys(source: str, filename: str = "<src>"):
+    """(literal keys, redacted-form count, dynamic f-string keys as (file, line))."""
+    keys: set[str] = set()
+    dynamic: list[tuple[str, int]] = []
+    state = {"redacted": 0}
+
+    def key_expr(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            keys.add(node.value)
+        elif isinstance(node, ast.JoinedStr):
+            tail = node.values[-1] if node.values else None
+            if (len(node.values) == 2 and isinstance(node.values[0], ast.FormattedValue)
+                    and isinstance(tail, ast.Constant) and tail.value == "_redacted"):
+                state["redacted"] += 1
+            else:
+                dynamic.append((filename, node.lineno))
+
+    def dict_expr(node):
+        if isinstance(node, ast.Dict):
+            for k in node.keys:
+                if k is not None:
+                    key_expr(k)
+
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Subscript) and _is_flags(node.value):
+            key_expr(node.slice)
+        elif isinstance(node, ast.Call):
+            if (isinstance(node.func, ast.Attribute) and _is_flags(node.func.value)
+                    and node.func.attr in {"setdefault", "pop", "get", "update"}):
+                if node.func.attr == "update":
+                    for arg in node.args:
+                        dict_expr(arg)
+                    for kw in node.keywords:
+                        if kw.arg:
+                            keys.add(kw.arg)
+                elif node.args:
+                    key_expr(node.args[0])
+            for kw in node.keywords:
+                if kw.arg and _ALIASES.search(kw.arg):
+                    dict_expr(kw.value)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(_is_flags(t) for t in targets):
+                dict_expr(node.value)
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if (isinstance(k, ast.Constant) and isinstance(k.value, str)
+                        and _ALIASES.search(k.value)):
+                    dict_expr(v)
+    return keys, state["redacted"], dynamic
+
+
+def test_scanner_self_test_detects_each_pattern():
+    src = (
+        "unknown_fields['single'] = 1\n"
+        'x.unknown_fields.setdefault("sd", 1)\n'
+        'c = Component(unknown_fields={"dictlit": 1})\n'
+        'c.model_copy(update={"unknown_fields": {"copyupd": 1}})\n'
+        'unk[ "alias1" ] = 1\n'
+        'flags["alias2"] = 1\n'
+        'unknown_fields.update({"upd": 1})\n'
+        'unknown_fields.pop("popped", None)\n'
+        'unknown["with_digit2"] = 1\n'
+        'unknown[f"{field}_redacted"] = 1\n'
+        'unknown[f"{field}_other"] = 1\n'
+    )
+    keys, redacted, dynamic = scan_unknown_keys(src, "t.py")
+    assert keys == {"single", "sd", "dictlit", "copyupd", "alias1", "alias2", "upd", "popped",
+                    "with_digit2"}
+    assert redacted == 1
+    assert dynamic == [("t.py", 11)]
+
+
 def test_every_unknown_field_key_in_source_is_mapped():
     src = Path(gaps_module.__file__).parents[1]
-    pattern = re.compile(r'unknown(?:_fields)?\["([a-z_]+)"\]')
-    found = set()
-    for path in src.rglob("*.py"):
+    found: set[str] = set()
+    problems: list[str] = []
+    for path in sorted(src.rglob("*.py")):
         if path.name == "gaps.py":
             continue
-        found.update(pattern.findall(path.read_text()))
+        keys, _, dynamic = scan_unknown_keys(path.read_text(), str(path))
+        found |= keys
+        problems += [f"dynamic unknown_fields key at {f}:{n}" for f, n in dynamic]
+    assert not problems, problems
     assert "vuln_lookup" in found  # the scan really finds keys
-    for key in found:
-        assert key in KNOWN_UNKNOWN_FIELD_KINDS or key.endswith("_redacted"), key
+    unmapped = {k for k in found if k not in KNOWN_UNKNOWN_FIELD_KINDS}
+    assert not unmapped, unmapped
+
+
+FLAG_DRIVEN = {k: v for k, v in KNOWN_UNKNOWN_FIELD_KINDS.items()
+               if k not in {"version", "producer", "origin", "mitigation"}}
+
+
+@pytest.mark.parametrize("key,kind", sorted(FLAG_DRIVEN.items()))
+def test_each_mapped_flag_emits_its_kind(key, kind):
+    gaps = run(clean(unknown_fields={key: info()}))
+    assert kind in kinds(gaps)
+    assert "unknown_field" not in kinds(gaps)
+
+
+def test_runtime_unmapped_key_yields_unknown_field_gap():
+    gaps = run(clean(unknown_fields={"licenses": info(), "weird": info()}))
+    assert [(g.kind, g.field) for g in gaps] == [
+        ("unknown_field", "licenses"), ("unknown_field", "weird")]
+    assert gaps[0].message == "An unrecognized unknown-value flag was set on this component."
+
+
+def test_identifiers_missing_and_flag_emit_both():
+    gaps = run(clean(identifiers=[], unknown_fields={"identifiers": info()}))
+    assert kinds(gaps) == ["missing_identifier", "identifier_dropped"]
+
+
+def test_identifiers_present_with_flag_only_dropped():
+    gaps = run(clean(unknown_fields={"identifiers": info()}))
+    assert kinds(gaps) == ["identifier_dropped"]
+
+
+def test_abandoned_without_eos_needs_mitigation():
+    gaps = run(clean(support_level=SupportLevel.abandoned))
+    assert [(g.kind, g.field) for g in gaps] == [
+        ("missing_support", "end_of_support"), ("legacy_no_mitigation", "end_of_support")]
+
+
+def test_no_longer_maintained_future_eos_needs_mitigation():
+    gaps = run(clean(support_level=SupportLevel.no_longer_maintained,
+                     end_of_support=date(2027, 6, 1)))
+    assert kinds(gaps) == ["legacy_no_mitigation"]
+
+
+def test_no_longer_maintained_with_mitigation_no_legacy_gap():
+    m = UnknownInfo(reason=Reason.withheld, justification="air-gapped")
+    gaps = run(clean(support_level=SupportLevel.no_longer_maintained,
+                     end_of_support=date(2027, 6, 1), unknown_fields={"mitigation": m}))
+    assert gaps == []
+
+
+def test_actively_maintained_no_eos_is_exempt():
+    assert run(clean(support_level=SupportLevel.actively_maintained)) == []
+
+
+def test_level_unknown_future_eos_only_level_gap():
+    gaps = run(clean(support_level=SupportLevel.unknown, end_of_support=date(2027, 6, 1)))
+    assert [(g.kind, g.field) for g in gaps] == [("missing_support", "support_level")]
+
+
+def test_end_of_support_today_is_not_past():
+    assert run(clean(end_of_support=TODAY)) == []
+
+
+def test_lookup_failed_messages_differ():
+    v = run(clean(lookup_status={"vuln": "failed", "support": "ok"}))[0]
+    s = run(clean(lookup_status={"vuln": "ok", "support": "failed"}))[0]
+    assert v.message == ("The vulnerability lookup failed: this component is NOT covered by "
+                         "the vulnerability assessment.")
+    assert s.message == "The support-status lookup failed: support status is unknown."
+
+
+def test_duplicate_ids_counted():
+    d = doc(clean("x"), clean("x"), clean("y"))
+    assert summarize(d, analyze(d, [], [], today=TODAY)).duplicate_ids == 2
+    assert summarize(doc(clean("y")), []).duplicate_ids == 0
 
 
 def test_5000_components_performance():

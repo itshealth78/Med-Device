@@ -12,6 +12,7 @@ GapKind = Literal[
     "unanswered_question", "legacy_no_mitigation",
     "build_mismatch",  # reserved, not produced in v1
     "unsupported_input",  # created when an upload can't be parsed
+    "unknown_field",
     "missing_name", "missing_origin", "redacted_value", "identifier_dropped", "hash_dropped",
     "support_not_mapped", "vuln_lookup_unavailable", "vuln_ids_dropped", "patched_component",
 ]
@@ -23,7 +24,7 @@ KIND_ORDER: tuple[str, ...] = (
     "redacted_value", "missing_support", "support_not_mapped", "legacy_no_mitigation",
     "lookup_failed", "vuln_lookup_unavailable", "vuln_ids_dropped", "patched_component",
     "ai_unconfirmed", "low_confidence_scan", "unanswered_question", "build_mismatch",
-    "unsupported_input",
+    "unsupported_input", "unknown_field",
 )
 
 # Every unknown_fields key the pipeline sets, and the gap kind it drives. The
@@ -43,6 +44,15 @@ KNOWN_UNKNOWN_FIELD_KINDS: dict[str, str] = {
     "mitigation": "legacy_no_mitigation",
 }
 
+# Keys whose gaps come from the component's own fields, not from the flag itself.
+_FIELD_DRIVEN = {"version", "producer", "origin", "mitigation"}
+# Flag-driven keys: the gap field they are reported under.
+_FLAG_FIELDS = {
+    "name": "name", "identifiers": "identifiers", "hashes": "hashes",
+    "upstream_match": "upstream_match", "vuln_lookup": "vuln", "support_lookup": "support",
+    "vuln_ids_dropped": "vulnerabilities",
+}
+
 _MESSAGES: dict[str, str] = {
     "missing_version": "Component version is unknown.",
     "version_conflict": "Sources disagree on the component version.",
@@ -58,7 +68,7 @@ _MESSAGES: dict[str, str] = {
     "support_not_mapped": "The component could not be mapped to a support-lifecycle "
                           "product; support status is unknown.",
     "legacy_no_mitigation": "Component is past end of support and no mitigation is documented.",
-    "lookup_failed": "A lookup failed; this result is missing, not clean.",
+    "unknown_field": "An unrecognized unknown-value flag was set on this component.",
     "vuln_lookup_unavailable": "Component is NOT covered by the vulnerability assessment: "
                                "no matching lookup was performed for this component version.",
     "vuln_ids_dropped": "Some vulnerability identifiers were dropped as malformed; "
@@ -71,6 +81,14 @@ _MESSAGES: dict[str, str] = {
     "build_mismatch": "Component does not match the built artifact.",
     "unsupported_input": "An uploaded input could not be parsed.",
 }
+
+_LOOKUP_FAILED_MESSAGES = {
+    "vuln": "The vulnerability lookup failed: this component is NOT covered by the "
+            "vulnerability assessment.",
+    "support": "The support-status lookup failed: support status is unknown.",
+}
+_MESSAGES["lookup_failed"] = "A lookup failed; this result is missing, not clean."
+_UNSUPPORTED_LEVELS = {SupportLevel.no_longer_maintained, SupportLevel.abandoned}
 
 _CONFIRMING = {Confidence.verified, Confidence.parsed, Confidence.customer_entered}
 
@@ -94,12 +112,14 @@ class Completeness(BaseModel):
     ai_unconfirmed: int
     with_gaps: int
     gap_count: int
+    duplicate_ids: int = 0
 
 
 def _gap(component_id: str | None, kind: GapKind, field: str,
          reason: Reason = Reason.unknown) -> Gap:
+    message = _LOOKUP_FAILED_MESSAGES[field] if kind == "lookup_failed" else _MESSAGES[kind]
     return Gap(component_id=component_id, field=field, kind=kind, reason=reason,
-               message=_MESSAGES[kind])
+               message=message)
 
 
 def _component_gaps(c: Component, conflicted: set[str], today: date) -> list[Gap]:
@@ -111,30 +131,32 @@ def _component_gaps(c: Component, conflicted: set[str], today: date) -> list[Gap
 
     if c.version == "unknown" and c.id not in conflicted:
         add("missing_version", "version")
-    if "name" in flags:
-        add("missing_name", "name")
-    if "identifiers" in flags:
-        add("identifier_dropped", "identifiers")
-    elif not c.identifiers:
+    if not c.identifiers:
         add("missing_identifier", "identifiers")
     if c.producer is None:
         add("missing_producer", "producer")
     if c.origin == Origin.unknown:
         add("missing_origin", "origin")
-    if "hashes" in flags:
-        add("hash_dropped", "hashes")
     for key in sorted(flags):
         if key.endswith("_redacted"):
             add("redacted_value", key[: -len("_redacted")])
+        elif key in _FIELD_DRIVEN:
+            continue
+        elif key in KNOWN_UNKNOWN_FIELD_KINDS:
+            add(KNOWN_UNKNOWN_FIELD_KINDS[key], _FLAG_FIELDS[key])  # type: ignore[arg-type]
+        else:
+            add("unknown_field", key)
 
-    support_unknown = c.support_level == SupportLevel.unknown and c.end_of_support is None
-    if c.lookup_status.get("support") == "failed":
+    support_failed = c.lookup_status.get("support") == "failed"
+    if support_failed:
         add("lookup_failed", "support")
-    elif support_unknown and "support_lookup" in flags:
-        add("support_not_mapped", "support")
-    elif support_unknown:
-        add("missing_support", "support")
-    if c.end_of_support is not None and c.end_of_support < today:
+    if not support_failed and "support_lookup" not in flags:
+        if c.support_level == SupportLevel.unknown:
+            add("missing_support", "support_level")
+        if c.end_of_support is None and c.support_level != SupportLevel.actively_maintained:
+            add("missing_support", "end_of_support")
+    past_eos = c.end_of_support is not None and c.end_of_support < today
+    if past_eos or c.support_level in _UNSUPPORTED_LEVELS:
         mitigation = flags.get("mitigation")
         if mitigation is None or not mitigation.justification.strip():
             add("legacy_no_mitigation", "end_of_support")
@@ -142,12 +164,8 @@ def _component_gaps(c: Component, conflicted: set[str], today: date) -> list[Gap
     vuln_status = c.lookup_status.get("vuln", "not_run")
     if vuln_status == "failed":
         add("lookup_failed", "vuln")
-    elif vuln_status != "ok" or "vuln_lookup" in flags:
+    elif vuln_status != "ok" and "vuln_lookup" not in flags:
         add("vuln_lookup_unavailable", "vuln")
-    if "vuln_ids_dropped" in flags:
-        add("vuln_ids_dropped", "vulnerabilities")
-    if "upstream_match" in flags:
-        add("patched_component", "upstream_match")
 
     confidences = {p.confidence for p in c.provenance}
     if Confidence.ai_unconfirmed in confidences:
@@ -188,6 +206,10 @@ def analyze(doc: SbomDocument, conflicts: list[Conflict], unanswered: list[str],
 def summarize(doc: SbomDocument, gaps: list[Gap]) -> Completeness:
     with_gap_ids = {g.component_id for g in gaps if g.component_id is not None}
     verified = ai = with_gaps = 0
+    id_counts: dict[str, int] = {}
+    for c in doc.components:
+        id_counts[c.id] = id_counts.get(c.id, 0) + 1
+    duplicates = sum(n for n in id_counts.values() if n > 1)
     for c in doc.components:
         confidences = {p.confidence for p in c.provenance}
         has_gap = c.id in with_gap_ids
@@ -197,4 +219,4 @@ def summarize(doc: SbomDocument, gaps: list[Gap]) -> Completeness:
         elif not has_gap and confidences & _CONFIRMING:
             verified += 1
     return Completeness(total=len(doc.components), verified=verified, ai_unconfirmed=ai,
-                        with_gaps=with_gaps, gap_count=len(gaps))
+                        with_gaps=with_gaps, gap_count=len(gaps), duplicate_ids=duplicates)
