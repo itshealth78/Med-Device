@@ -6,7 +6,7 @@ import stat
 import tarfile
 import unicodedata
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from fda_sbom.jobs.errors import UnsafeArchive
 
@@ -29,6 +29,8 @@ _ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06")
 # Tar header kinds whose payload tarfile reads fully into memory (PAX, GNU long name/link).
 _HEADER_KINDS = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
                  tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+_OVERRIDING_KINDS = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME,
+                     tarfile.GNUTYPE_LONGLINK)
 MAX_EXT_HEADER = 64 * 1024  # one PAX / GNU long-name header
 MAX_HEADER_BYTES = 1024 * 1024  # all of them together, plus HEADER_ALLOWANCE per entry
 HEADER_ALLOWANCE = 1024  # a legitimate entry's own extended header (GNU tar --format=posix) fits
@@ -44,6 +46,7 @@ class _HeaderBudget:
         self.cap = cap
         self.used = 0
         self.global_used = 0
+        self.previous = None  # type of the header before the current one
         self.entries = lambda: 0  # replaced by the sink's entry counter
 
 
@@ -78,6 +81,11 @@ def _checked_tarinfo(budget: _HeaderBudget) -> type[tarfile.TarInfo]:
         def _proc_member(self, tf):
             if self.type == tarfile.GNUTYPE_SPARSE:
                 raise UnsafeArchive(BAD_TYPE)
+            # Python applies the FIRST of two consecutive extended headers, GNU tar the last:
+            # the file would be named differently than the customer's own tar shows.
+            if self.type == budget.previous and self.type in _OVERRIDING_KINDS:
+                raise UnsafeArchive(BAD_TYPE)
+            budget.previous = self.type
             if self.type in _HEADER_KINDS:
                 budget.used += self.size
                 allowed = min(budget.cap + HEADER_ALLOWANCE * budget.entries(), MAX_HEADER_CEILING)
@@ -113,7 +121,7 @@ class _TarStream:
         return data
 
 
-def _normalize(raw: str, is_dir: bool) -> PurePosixPath | None:
+def _normalize(raw: str, is_dir: bool) -> tuple[str, ...] | None:
     """The member name as a safe relative path, or UnsafeArchive. "." and "./" (a root
     directory entry) give None. Backslash counts as a separator."""
     # Cc: control characters. Cs: lone surrogates, i.e. names that are not valid UTF-8
@@ -136,7 +144,7 @@ def _normalize(raw: str, is_dir: bool) -> PurePosixPath | None:
         if is_dir:
             return None
         raise UnsafeArchive(BAD_NAME)
-    return PurePosixPath(*parts)
+    return tuple(parts)
 
 
 class _Sink:
@@ -144,8 +152,10 @@ class _Sink:
 
     def __init__(self, root: Path, consumed, max_files: int, max_total: int, max_ratio: int):
         self.root = root
+        self._root_s = str(root)
+        self._dirs: set[tuple[str, ...]] = {()}  # directories created so far (the root counts as one)
         self.files: list[Path] = []
-        self._seen: set[PurePosixPath] = set()
+        self._seen: set[tuple[str, ...]] = set()
         self._entries = 0
         self._max_files = max_files
         self._max_total = max_total
@@ -153,7 +163,7 @@ class _Sink:
         self._consumed = consumed  # compressed bytes read so far
         self._total = 0
 
-    def accept(self, raw: str, is_dir: bool) -> PurePosixPath | None:
+    def accept(self, raw: str, is_dir: bool) -> tuple[str, ...] | None:
         """Validate one member name (before anything is written for it)."""
         self._entries += 1  # every entry counts, including repeated "." root entries
         if self._entries > self._max_files:
@@ -175,32 +185,43 @@ class _Sink:
         if size > self._max_total:
             raise UnsafeArchive(LIMIT)
 
-    def _mkdirs(self, parts: tuple[str, ...]) -> Path:
-        path = self.root
-        for part in parts:
-            path = path / part
-            try:
-                os.mkdir(path, 0o700)
-                os.chmod(path, 0o700)
-            except FileExistsError:
-                if not stat.S_ISDIR(os.lstat(path).st_mode):  # a file or symlink is in the way
-                    raise UnsafeArchive(BAD_NAME) from None
-        return path
+    def _mkdir(self, parts: tuple[str, ...]) -> None:
+        if len(self._dirs) > self._max_files:  # explicit and implicit directories together
+            raise UnsafeArchive(LIMIT)
+        path = self._root_s + os.sep + os.sep.join(parts)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:  # everything here is ours: an existing entry is a name clash
+            raise UnsafeArchive(BAD_NAME) from None
+        os.chmod(path, 0o700)
+        self._dirs.add(parts)
 
-    def _inside(self, path: Path) -> None:
-        if os.path.commonpath([self.root, os.path.realpath(path)]) != str(self.root):
-            raise UnsafeArchive(BAD_NAME)
+    def _ensure_dir(self, parts: tuple[str, ...]) -> None:
+        """Create the directory and any missing parents, each exactly once: the nearest
+        known ancestor is found first, so a path is walked once, not once per member."""
+        missing = []
+        depth = len(parts)
+        while depth and parts[:depth] not in self._dirs:
+            missing.append(depth)
+            depth -= 1
+        for depth in reversed(missing):
+            self._mkdir(parts[:depth])
 
-    def make_dir(self, rel: PurePosixPath) -> None:
-        self._inside(self._mkdirs(rel.parts))
+    def make_dir(self, rel: tuple[str, ...]) -> None:
+        self._ensure_dir(rel)
 
-    def write_file(self, rel: PurePosixPath, reader) -> None:
-        parent = self._mkdirs(rel.parts[:-1])
-        target = parent / rel.parts[-1]
-        self._inside(target)
+    def write_file(self, rel: tuple[str, ...], reader) -> None:
+        # Containment without a per-member realpath: the root is a fresh directory we
+        # created; every directory below it was made by os.mkdir here (which never follows
+        # a symlink and fails on an existing entry), no symlink is ever created, member
+        # names have no "..", absolute, drive or empty segments (see _normalize), and the
+        # file itself is opened O_CREAT|O_EXCL|O_NOFOLLOW.
+        self._ensure_dir(rel[:-1])
+        target = self._root_s + os.sep + os.sep.join(rel)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "wb") as out:
-            os.fchmod(out.fileno(), 0o600)
+            self._verify_open_file(fd)
+            os.fchmod(fd, 0o600)
             written = 0
             while chunk := reader.read(CHUNK):
                 written += len(chunk)
@@ -209,7 +230,16 @@ class _Sink:
                 if written > self._max_total or self._total > self._max_total or self._total > self._max_ratio * self._consumed():
                     raise UnsafeArchive(LIMIT)
                 out.write(chunk)
-        self.files.append(Path(*rel.parts))
+        self.files.append(Path(*rel))
+
+    def _verify_open_file(self, fd: int) -> None:
+        """Cheap final check: where the kernel says the open file really is (one readlink)."""
+        try:
+            real = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return  # no /proc: the guarantees above still hold
+        if not real.startswith(self._root_s + os.sep):
+            raise UnsafeArchive(BAD_NAME)
 
 
 def _declared_total(infos) -> int:
@@ -245,6 +275,15 @@ def _extract_zip(raw, sink: _Sink, archive_size: int, max_files: int, max_total:
                 sink.write_file(rel, member)
 
 
+def _refuse_size_overrides(tf: tarfile.TarFile, member: tarfile.TarInfo) -> None:
+    """PAX "size" and GNU sparse records replace the size tarfile uses for the data, so
+    a file would be written truncated (GNU tar errors out on these). Refused whether they
+    arrive in an extended or a global header."""
+    for headers in (tf.pax_headers, member.pax_headers):
+        if "size" in headers or any(key.startswith("GNU.sparse.") for key in headers):
+            raise UnsafeArchive(BAD_TYPE)
+
+
 def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_total: int, max_ratio: int,
                  max_header_bytes: int) -> None:
     source = gzip.GzipFile(fileobj=raw, mode="rb") if gzipped else raw
@@ -256,6 +295,7 @@ def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_total: int
             declared = 0
             for member in tf:
                 tf.members.clear()  # stream mode would otherwise keep every TarInfo
+                _refuse_size_overrides(tf, member)
                 if member.isdir():
                     rel = sink.accept(member.name, True)
                     if rel is not None:
@@ -269,6 +309,11 @@ def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_total: int
                     sink.write_file(rel, tf.extractfile(member))
                 else:  # symlink, hard link, device, FIFO, sparse: rejected, not skipped
                     raise UnsafeArchive(BAD_TYPE)
+            # Nothing but NUL padding may follow the end of the archive: a second archive
+            # appended to the first would otherwise be dropped without a word.
+            while data := tf.fileobj.read(CHUNK):
+                if data.count(b"\0") != len(data):
+                    raise UnsafeArchive(UNREADABLE)
     finally:
         if gzipped:
             source.close()
