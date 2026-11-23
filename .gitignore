@@ -1,0 +1,7 @@
+.remember/
+.superpowers/
+__pycache__/
+*.pyc
+.venv/
+data/
+.env
