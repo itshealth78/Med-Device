@@ -338,10 +338,10 @@ def _declared_total(infos) -> int:
 
 
 CD_ENTRY = 46  # fixed part of a central directory entry
-MAX_CD_BYTES = 64 * 1024 * 1024
+MAX_CD_BYTES = 16 * 1024 * 1024
 
 
-def _check_central_directory(raw, archive_size: int, limit: int) -> None:
+def _check_central_directory(raw, archive_size: int, limit: int) -> int:
     """Walk the central directory BEFORE zipfile builds its entry list, bounded in bytes and
     entries, using zipfile's own end-record selection (same EOCD / zip64 record, same
     prepended-data arithmetic) so both see the same directory. zipfile ignores the declared
@@ -370,13 +370,16 @@ def _check_central_directory(raw, archive_size: int, limit: int) -> None:
             raise UnsafeArchive(LIMIT)
     if pos != size_cd or count != declared:
         raise UnsafeArchive(UNREADABLE)
+    return count
 
 
 def _extract_zip(raw, sink: _Sink, archive_size: int, max_files: int, max_dirs: int, max_total: int,
                  max_ratio: int) -> None:
-    _check_central_directory(raw, archive_size, 2 * max_files + max_dirs)  # before ZipFile builds its list
+    walked = _check_central_directory(raw, archive_size, 2 * max_files + max_dirs)  # before ZipFile builds its list
     with zipfile.ZipFile(raw) as zf:
         infos = zf.infolist()
+        if len(infos) != walked:  # zipfile and our walk must see the same directory
+            raise UnsafeArchive(UNREADABLE)
         plan = []
         for info in infos:
             if info.flag_bits & 0x1:
@@ -433,7 +436,8 @@ def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_dirs: int,
                     if rel is not None:
                         sink.make_dir(rel)
                 elif member.isreg() and not member.issparse():
-                    if member.name.endswith("/"):  # GNU tar makes a directory and skips the data
+                    # GNU tar makes a directory and skips the data; tarfile strips a PAX path's trailing "/"
+                    if member.name.endswith("/") or member.pax_headers.get("path", "").endswith("/"):
                         raise UnsafeArchive(BAD_TYPE)
                     rel = sink.accept(member.name, False)
                     declared += member.size

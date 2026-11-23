@@ -36,4 +36,4 @@ fda_sbom = ["templates/*.j2"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-m 'not slow'"
-markers = ["slow: validates a 5000-component document with the real validators (run with -m slow)"]
+markers = ["slow: slower tests (5000-component validator run, archive bomb and boundary tests); run with -m slow"]

@@ -455,6 +455,7 @@ def test_huge_pax_or_gnu_longname_header_is_rejected_fast_with_flat_memory(tmp_p
     assert not (area / "dest").exists()
 
 
+@pytest.mark.slow
 def test_a_million_dot_entries_are_counted_against_max_files(tmp_path, area):
     block = _tar_header(b"./", b"5", 0)
     archive = _write_tgz(tmp_path / "a.tgz", (block * 1000 for _ in range(1000)))
@@ -562,6 +563,7 @@ def test_pax_size_record_cannot_hide_a_following_oversized_header(tmp_path, area
     _assert_rejected(archive, area / "dest", "archive member type not allowed")
 
 
+@pytest.mark.slow
 def test_thousands_of_maximum_size_pax_headers_hit_the_total_header_cap(tmp_path, area):
     payload = b"5 a=\n" * 12_288  # 60 KiB of 5-byte records: cheap to build, expensive to parse
     head = _tar_header(b"pax", b"x", len(payload)) + payload
@@ -880,6 +882,7 @@ def _deep_ustar_roundtrip(tmp_path, area, count):
     assert sum(len(d) for _, d, _ in os.walk(area / "dest")) == 122  # each directory created once
 
 
+@pytest.mark.slow
 def test_500_files_each_in_its_own_120_level_chain_hit_the_directory_cap(tmp_path, area):
     prefix = (b"a/" * 77)[:-1]
     headers = (_tar_header(b"a/" * 45 + b"f", b"0", 0, prefix=b"%05d" % i + prefix[5:]) for i in range(500))
@@ -899,6 +902,7 @@ def _deep_longname_tar(path: Path, count: int) -> Path:
     return _write_tgz(path, chunks())
 
 
+@pytest.mark.slow
 def test_2000_files_with_1000_character_names_extract_quickly(tmp_path, area):
     files, error, elapsed = _timed(_deep_longname_tar(tmp_path / "a.tgz", 2000), area / "dest")
     assert error is None and len(files) == 2000
@@ -1207,12 +1211,14 @@ def _project_tar(path: Path, files: int, dirs: int) -> Path:
     return _tar(path, *chunks(), gz=False)
 
 
+@pytest.mark.slow
 def test_15000_files_in_6000_directories_with_directory_entries_are_accepted(tmp_path, area):
     files, error, elapsed = _timed(_project_tar(tmp_path / "a.tar", 15_000, 6_000), area / "dest")
     assert error is None and len(files) == 15_000
     assert elapsed < 10
 
 
+@pytest.mark.slow
 def test_zip_with_15000_files_and_6000_directory_entries_is_accepted(tmp_path, area):
     path = tmp_path / "a.zip"
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
@@ -1409,3 +1415,110 @@ def test_ordinary_zips_still_extract(tmp_path, area, kwargs):
     path = tmp_path / "a.zip"
     path.write_bytes(_zip_bytes(["a.txt", "d/b.txt"], **kwargs))
     assert sorted(extract_archive(path, area / "dest")) == [Path("a.txt"), Path("d/b.txt")]
+
+
+# ------------------------------------------------------------------ Task 12a-d
+
+@pytest.mark.parametrize("kind", [b"x", b"X"])
+@pytest.mark.parametrize("path, data", [(b"dir/", b"x" * 41), (b"dir/", b""), (b"a//", b"x" * 41)])
+def test_a_pax_path_ending_in_a_slash_is_not_written_as_a_file(tmp_path, area, kind, path, data):
+    member = _tar_header(b"sbom.json", b"0", len(data)) + _pad(data)
+    archive = _seq(tmp_path / "a.tar", (kind, _record(b"path", path)), member=member)
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_an_ordinary_pax_path_still_extracts(tmp_path, area):
+    member = _tar_header(b"x", b"0", 5) + _pad(b"hello")
+    archive = _seq(tmp_path / "a.tar", (b"x", _record(b"path", b"sub/file.txt")), member=member)
+    assert extract_archive(archive, area / "dest") == [Path("sub/file.txt")]
+    assert (area / "dest" / "sub" / "file.txt").read_bytes() == b"hello"
+
+
+def test_a_pax_key_containing_a_nul_is_refused():
+    payload = _record(b"a\x00size", b"1")
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        archive_module._scan_pax(payload, len(payload), False)
+
+
+# -- zip central directory guards (each test kills one mutant)
+
+_BIG_ZIP = []
+
+
+def _big_zip() -> bytes:
+    if not _BIG_ZIP:
+        _BIG_ZIP.append(_zip_bytes([f"f{i}" for i in range(60_001)]))
+    return _BIG_ZIP[0]
+
+
+class _ZipFileSpy:
+    """Stands in for zipfile.ZipFile and records whether the walk let the archive through."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, *a, **k):
+        self.calls += 1
+        raise zipfile.BadZipFile
+
+
+def _refused_before_zipfile(path, dest, monkeypatch, message):
+    spy = _ZipFileSpy()
+    monkeypatch.setattr(archive_module.zipfile, "ZipFile", spy)
+    with pytest.raises(UnsafeArchive, match=message):
+        extract_archive(path, dest)
+    assert spy.calls == 0
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("size_cd", [16 * 1024 * 1024 + 1, 0xFFFFFFFF])
+def test_central_directory_byte_cap_is_16_mib(tmp_path, area, monkeypatch, size_cd):
+    import struct
+    start = b"PK\x03\x04" + b"\0" * 26
+    path = tmp_path / "a.zip"
+    path.write_bytes(start + struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, size_cd, 0, 0))
+    _refused_before_zipfile(path, area / "dest", monkeypatch, "archive limit exceeded")
+
+
+def test_a_real_60000_entry_directory_is_far_below_the_byte_cap():
+    data = _big_zip()
+    rec = zipfile._EndRecData(io.BytesIO(data))
+    assert rec[zipfile._ECD_SIZE] < 16 * 1024 * 1024
+    assert archive_module._check_central_directory(io.BytesIO(data), len(data), 60_001) == 60_001
+
+
+def test_the_walk_uses_the_real_position_of_the_directory_not_the_stored_offset(tmp_path, area, monkeypatch):
+    """A PK-prefixed file (so it is sniffed as zip) with a zip appended: the EOCD offset is
+    relative to the appended zip; only location - size_cd finds the directory."""
+    path = tmp_path / "a.zip"
+    path.write_bytes(b"PK\x03\x04" + b"\0" * 100 + _big_zip())
+    _refused_before_zipfile(path, area / "dest", monkeypatch, "archive limit exceeded")
+
+
+def test_a_directory_whose_last_entry_overruns_its_declared_size_is_refused(tmp_path, area, monkeypatch):
+    data = bytearray(_zip_bytes(["a"]))
+    cd = data.find(b"PK\x01\x02")
+    data[cd + 28] += 5  # file name length 1 -> 6: the entry now extends past size_cd
+    path = tmp_path / "a.zip"
+    path.write_bytes(bytes(data))
+    _refused_before_zipfile(path, area / "dest", monkeypatch, "archive unreadable or unsupported")
+
+
+def test_a_bad_central_entry_signature_mid_walk_is_refused(tmp_path, area, monkeypatch):
+    data = bytearray(_zip_bytes(["a", "b"]))
+    second = data.find(b"PK\x01\x02", data.find(b"PK\x01\x02") + 1)
+    data[second:second + 4] = b"PK\x01\x03"
+    path = tmp_path / "a.zip"
+    path.write_bytes(bytes(data))
+    _refused_before_zipfile(path, area / "dest", monkeypatch, "archive unreadable or unsupported")
+
+
+def test_zipfile_and_the_walk_must_agree_on_the_entry_count(tmp_path, area, monkeypatch):
+    path = tmp_path / "a.zip"
+    path.write_bytes(_zip_bytes(["a", "b"]))
+    monkeypatch.setattr(archive_module, "_check_central_directory", lambda *a: 5)
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
