@@ -1,0 +1,424 @@
+import json
+import time
+from datetime import date, datetime, timezone
+
+import pytest
+from cyclonedx.schema import SchemaVersion
+from cyclonedx.validation.json import JsonStrictValidator
+from spdx_tools.spdx.parser.jsonlikedict.json_like_dict_parser import JsonLikeDictParser
+from spdx_tools.spdx.validation.document_validator import validate_full_spdx_document
+
+from fda_sbom.export.cyclonedx_out import dumps, to_cyclonedx
+from fda_sbom.export.spdx_out import to_spdx
+from fda_sbom.gaps import Gap, analyze, summarize
+from fda_sbom.inputs.cyclonedx_in import parse_sbom
+from fda_sbom.model import (
+    Component,
+    Confidence,
+    Hash,
+    Origin,
+    Provenance,
+    Reason,
+    SbomDocument,
+    SupportLevel,
+    UnknownInfo,
+    Vulnerability,
+)
+
+CREATED = datetime(2026, 11, 23, 9, 30, 15, tzinfo=timezone.utc)
+SHA256 = "a" * 64
+
+
+def prov(source="manifest", confidence=Confidence.parsed, detail="a.json"):
+    return Provenance(source=source, detail=detail, confidence=confidence)
+
+
+def comp(cid="c1", **kw) -> Component:
+    base = dict(
+        id=cid, name=cid, producer="Acme", version="1.0",
+        identifiers=[f"pkg:generic/{cid}@1.0"], origin=Origin.open_source,
+        support_level=SupportLevel.actively_maintained,
+        provenance=[prov()], lookup_status={"vuln": "ok", "support": "ok"},
+    )
+    base.update(kw)
+    return Component(**base)
+
+
+def make_doc(components, **kw) -> SbomDocument:
+    base = dict(device_name="Pump X", build_version="2.1", components=components,
+                author="Acme Med", generation_context="manifest", created=CREATED)
+    base.update(kw)
+    return SbomDocument(**base)
+
+
+def export(doc, tool_version="0.1.0"):
+    gaps = analyze(doc, [], [], today=date(2026, 11, 23))
+    return to_cyclonedx(doc, gaps, tool_version), gaps
+
+
+def validate_cdx(bom: dict):
+    return JsonStrictValidator(SchemaVersion.V1_6).validate_str(dumps(bom))
+
+
+def props(node: dict) -> list[tuple[str, str]]:
+    return [(p["name"], p["value"]) for p in node.get("properties", [])]
+
+
+def prop(node: dict, name: str) -> list[str]:
+    return [v for n, v in props(node) if n == name]
+
+
+def spdx_messages(d: dict):
+    return validate_full_spdx_document(JsonLikeDictParser().parse(d))
+
+
+def test_cyclonedx_validates_against_schema():
+    bom, _ = export(make_doc([comp("a"), comp("b", depends_on=["a"])]))
+    assert validate_cdx(bom) is None
+
+
+def test_cisa_2026_metadata_present():
+    doc = make_doc([comp("a", provenance=[prov("manifest"), prov("container_scan")])])
+    bom, gaps = export(doc, "9.9.9")
+    meta = bom["metadata"]
+    assert bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6"
+    assert bom["version"] == 1
+    assert bom["serialNumber"].startswith("urn:uuid:")
+    assert meta["timestamp"] == "2026-11-23T09:30:15Z"
+    assert meta["authors"] == [{"name": "Acme Med"}]
+    assert meta["tools"]["components"] == [
+        {"type": "application", "name": "fda-sbom-draft", "version": "9.9.9"}]
+    assert meta["lifecycles"] == [{"phase": "pre-build"}, {"phase": "post-build"}]
+    assert prop(meta, "fda:generation_context") == ["container_scan,manifest"]
+    assert prop(meta, "fda:author_signature") == ["not signed"]
+    assert prop(meta, "fda:device") == ["Pump X"]
+    assert prop(meta, "fda:build_version") == ["2.1"]
+    assert prop(meta, "fda:draft") == [
+        "drafting aid: the manufacturer reviews, owns, and submits this document"]
+    c = summarize(doc, gaps)
+    assert prop(meta, "fda:completeness.total") == ["1"]
+    assert prop(meta, "fda:completeness.gap_count") == [str(c.gap_count)]
+    assert prop(meta, "fda:completeness.duplicate_ids") == ["0"]
+
+
+def test_serial_number_is_deterministic_and_content_derived():
+    a, _ = export(make_doc([comp("a")]))
+    again, _ = export(make_doc([comp("a")]))
+    other, _ = export(make_doc([comp("b")]))
+    assert a["serialNumber"] == again["serialNumber"]
+    assert a["serialNumber"] != other["serialNumber"]
+
+
+def test_naive_created_is_exported_as_utc_z():
+    bom, _ = export(make_doc([comp("a")], created=datetime(2026, 1, 2, 3, 4, 5)))
+    assert bom["metadata"]["timestamp"] == "2026-01-02T03:04:05Z"
+
+
+def test_document_level_gap_is_exported():
+    doc = make_doc([comp("a")])
+    gaps = [Gap(component_id=None, field="q7", kind="unanswered_question", message="m")]
+    bom = to_cyclonedx(doc, gaps, "1")
+    assert prop(bom["metadata"], "fda:gap") == ["unanswered_question:q7"]
+
+
+def test_gap_for_component_absent_from_document_is_not_dropped():
+    gaps = [Gap(component_id="ghost", field="version", kind="missing_version", message="m")]
+    bom = to_cyclonedx(make_doc([comp("a")]), gaps, "1")
+    assert prop(bom["metadata"], "fda:gap") == ["missing_version:version@ghost"]
+
+
+def test_unknown_version_serialized_as_unknown():
+    bom, _ = export(make_doc([comp("a", version="unknown")]))
+    assert bom["components"][0]["version"] == "unknown"
+    assert validate_cdx(bom) is None
+
+
+def test_support_fields_present():
+    c = comp("a", support_level=SupportLevel.no_longer_maintained,
+             end_of_support=date(2025, 6, 30))
+    bom, _ = export(make_doc([c, comp("b")]))
+    a, b = bom["components"]
+    assert prop(a, "fda:support_level") == ["no_longer_maintained"]
+    assert prop(a, "fda:end_of_support") == ["2025-06-30"]
+    assert prop(a, "fda:origin") == ["open_source"]
+    assert prop(b, "fda:support_level") == ["actively_maintained"]
+    assert prop(b, "fda:end_of_support") == []
+
+
+def test_unknown_fields_carry_reason():
+    c = comp("a", unknown_fields={
+        "version": UnknownInfo(reason=Reason.withheld, justification="vendor refuses"),
+        "weird_key": UnknownInfo(reason=Reason.unknown, justification=""),
+    })
+    bom, _ = export(make_doc([c]))
+    a = bom["components"][0]
+    assert prop(a, "fda:unknown.version") == ["withheld: vendor refuses"]
+    assert prop(a, "fda:unknown.weird_key") == ["unknown: "]
+
+
+def test_unknown_producer_omits_supplier_and_says_so():
+    bom, _ = export(make_doc([comp("a", producer=None)]))
+    a = bom["components"][0]
+    assert "supplier" not in a
+    assert prop(a, "fda:producer") == ["unknown"]
+    assert len(prop(a, "fda:unknown.producer")) == 1
+    assert validate_cdx(bom) is None
+
+
+def test_known_producer_becomes_supplier_without_producer_property():
+    bom, _ = export(make_doc([comp("a")]))
+    a = bom["components"][0]
+    assert a["supplier"] == {"name": "Acme"}
+    assert prop(a, "fda:producer") == []
+
+
+def test_unknown_producer_entry_is_not_duplicated():
+    c = comp("a", producer=None, unknown_fields={
+        "producer": UnknownInfo(reason=Reason.unknown, justification="not stated")})
+    a = export(make_doc([c]))[0]["components"][0]
+    assert prop(a, "fda:unknown.producer") == ["unknown: not stated"]
+
+
+def test_identifiers_split_into_purl_cpe_and_extras():
+    c = comp("a", identifiers=["PKG:npm/x@1", "cpe:2.3:a:v:p:1:*:*:*:*:*:*:*",
+                               "pkg:npm/y@2", "weird-id"])
+    a = export(make_doc([c]))[0]["components"][0]
+    assert a["purl"] == "PKG:npm/x@1"
+    assert a["cpe"] == "cpe:2.3:a:v:p:1:*:*:*:*:*:*:*"
+    assert prop(a, "fda:identifier") == ["pkg:npm/y@2", "weird-id"]
+
+
+def test_hashes_mapped_and_unmappable_hash_flagged():
+    c = comp("a", hashes=[Hash(algorithm="sha256", value=SHA256.upper()),
+                          Hash(algorithm="sha-1", value="b" * 40),
+                          Hash(algorithm="ADLER32", value="deadbeef"),
+                          Hash(algorithm="SHA-256", value="not-hex")])
+    bom, _ = export(make_doc([c]))
+    a = bom["components"][0]
+    assert a["hashes"] == [{"alg": "SHA-256", "content": SHA256.upper()},
+                           {"alg": "SHA-1", "content": "b" * 40}]
+    unknown = prop(a, "fda:unknown.hashes")
+    assert len(unknown) == 2 and "ADLER32" in unknown[0] and "deadbeef" in unknown[0]
+    assert validate_cdx(bom) is None
+
+
+def test_license_id_name_and_expression():
+    c1 = comp("a", licenses=["mit"])
+    c2 = comp("b", licenses=["Acme Proprietary EULA"])
+    c3 = comp("c", licenses=["Apache-2.0 OR MIT"])
+    c4 = comp("d", licenses=["MIT", "Apache-2.0 OR MIT"])
+    bom, _ = export(make_doc([c1, c2, c3, c4]))
+    a, b, c, d = bom["components"]
+    assert a["licenses"] == [{"license": {"id": "MIT"}}]
+    assert b["licenses"] == [{"license": {"name": "Acme Proprietary EULA"}}]
+    assert c["licenses"] == [{"expression": "Apache-2.0 OR MIT"}]
+    assert d["licenses"] == [{"license": {"id": "MIT"}},
+                             {"license": {"name": "Apache-2.0 OR MIT"}}]
+    assert validate_cdx(bom) is None
+
+
+def test_dependencies_listed_for_every_component_and_unknown_target_recorded():
+    a, b = comp("a", depends_on=["b", "missing"]), comp("b")
+    bom, _ = export(make_doc([a, b]))
+    assert bom["dependencies"] == [{"ref": "a", "dependsOn": ["b"]},
+                                   {"ref": "b", "dependsOn": []}]
+    assert prop(bom["components"][0], "fda:unknown.depends_on") == ["missing"]
+    assert validate_cdx(bom) is None
+
+
+def test_bom_refs_unique_for_empty_and_duplicate_ids():
+    comps = [comp("", name="x y"), comp("", name="x y"), comp("d"), comp("d"), comp("d")]
+    bom, _ = export(make_doc(comps))
+    refs = [c["bom-ref"] for c in bom["components"]]
+    assert len(set(refs)) == 5 and all(refs)
+    assert refs[2] == "d" and refs[0] == "c-0-x-y"
+    assert [d["ref"] for d in bom["dependencies"]] == refs
+    assert validate_cdx(bom) is None
+
+
+def test_vulnerabilities_exported_with_kev_and_rationale():
+    v = Vulnerability(id="CVE-2024-1", source="OSV", in_kev=True,
+                      looked_up_on=date(2026, 11, 20), customer_rationale="not reachable")
+    v2 = Vulnerability(id="CVE-2024-2", source="OSV", in_kev=False,
+                       looked_up_on=date(2026, 11, 20))
+    bom, _ = export(make_doc([comp("a", vulnerabilities=[v, v2])]))
+    assert bom["vulnerabilities"] == [
+        {"id": "CVE-2024-1", "source": {"name": "OSV"}, "affects": [{"ref": "a"}],
+         "analysis": {"detail": "not reachable"},
+         "properties": [{"name": "fda:in_kev", "value": "true"},
+                        {"name": "fda:looked_up_on", "value": "2026-11-20"}]},
+        {"id": "CVE-2024-2", "source": {"name": "OSV"}, "affects": [{"ref": "a"}],
+         "properties": [{"name": "fda:in_kev", "value": "false"},
+                        {"name": "fda:looked_up_on", "value": "2026-11-20"}]},
+    ]
+    assert validate_cdx(bom) is None
+
+
+def test_failed_lookup_is_never_presented_as_clean():
+    failed = comp("a", lookup_status={"vuln": "failed", "support": "ok"})
+    bom, _ = export(make_doc([failed, comp("b")]))
+    assert "vulnerabilities" not in bom
+    a = bom["components"][0]
+    assert prop(a, "fda:lookup_status.vuln") == ["failed"]
+    assert "lookup_failed:vuln" in prop(a, "fda:gap")
+
+
+def test_every_component_field_unknown_and_gap_is_present():
+    c = Component(
+        id="full", name="libfull", producer="ProdCo", version="3.2.1",
+        identifiers=["pkg:npm/libfull@3.2.1", "cpe:2.3:a:p:libfull:3.2.1:*:*:*:*:*:*:*"],
+        hashes=[Hash(algorithm="SHA-512", value="c" * 128)], licenses=["MIT"],
+        origin=Origin.commercial, depends_on=["other"],
+        provenance=[Provenance(source="questionnaire", detail="q3",
+                               confidence=Confidence.customer_entered),
+                    prov("existing_sbom", Confidence.parsed, "old.json")],
+        support_level=SupportLevel.abandoned, end_of_support=date(2024, 1, 31),
+        device_functions=["infusion control", "alarm"],
+        vulnerabilities=[Vulnerability(id="CVE-1", source="NVD", in_kev=False,
+                                       looked_up_on=date(2026, 11, 1),
+                                       customer_rationale="mitigated")],
+        lookup_status={"vuln": "ok", "support": "failed"},
+        unknown_fields={"mitigation": UnknownInfo(reason=Reason.unknown, justification="none")},
+    )
+    other = comp("other")
+    doc = make_doc([c, other])
+    bom, gaps = export(doc)
+    out = bom["components"][0]
+    assert (out["name"], out["version"], out["supplier"]) == ("libfull", "3.2.1", {"name": "ProdCo"})
+    assert out["purl"] == "pkg:npm/libfull@3.2.1" and out["cpe"].startswith("cpe:2.3:")
+    assert out["hashes"] == [{"alg": "SHA-512", "content": "c" * 128}]
+    assert out["licenses"] == [{"license": {"id": "MIT"}}]
+    assert prop(out, "fda:origin") == ["commercial"]
+    assert prop(out, "fda:support_level") == ["abandoned"]
+    assert prop(out, "fda:end_of_support") == ["2024-01-31"]
+    assert prop(out, "fda:confidence") != []
+    assert prop(out, "fda:provenance") == [
+        "questionnaire|q3|customer_entered", "existing_sbom|old.json|parsed"]
+    assert prop(out, "fda:lookup_status.vuln") == ["ok"]
+    assert prop(out, "fda:lookup_status.support") == ["failed"]
+    assert prop(out, "fda:device_function") == ["infusion control", "alarm"]
+    assert prop(out, "fda:unknown.mitigation") == ["unknown: none"]
+    assert {v for v in prop(out, "fda:gap")} == {
+        f"{g.kind}:{g.field}" for g in gaps if g.component_id == "full"}
+    assert bom["dependencies"][0] == {"ref": "full", "dependsOn": ["other"]}
+    assert bom["vulnerabilities"][0]["id"] == "CVE-1"
+    assert validate_cdx(bom) is None
+
+
+def test_confidence_property_lists_each_distinct_confidence():
+    c = comp("a", provenance=[prov(confidence=Confidence.parsed),
+                              prov("ai_extraction", Confidence.ai_unconfirmed),
+                              prov(confidence=Confidence.parsed, detail="b.json")])
+    a = export(make_doc([c]))[0]["components"][0]
+    assert prop(a, "fda:confidence") == ["parsed", "ai_unconfirmed"]
+
+
+def test_hostile_and_long_strings_validate():
+    long = "é" * 5000
+    comps = [comp("u", name='na"me </script> ünï 😀', version="1.0</"),
+             comp("l", name=long, version=long, licenses=[long]),
+             comp("d1", name="dup"), comp("d2", name="dup")]
+    bom, _ = export(make_doc(comps, device_name="<b>Pump</b> \"X\""))
+    assert validate_cdx(bom) is None
+    assert json.loads(dumps(bom)) == bom
+    assert bom["components"][0]["name"] == 'na"me </script> ünï 😀'
+    long_comp = bom["components"][1]
+    assert long_comp["version"] == long[:1024]
+    assert prop(long_comp, "fda:version.full") == [long]
+
+
+def test_dumps_is_deterministic_text():
+    bom, _ = export(make_doc([comp("a")]))
+    assert dumps(bom) == dumps(export(make_doc([comp("a")]))[0])
+    assert dumps({"x": "é"}) == '{\n  "x": "é"\n}'
+
+
+def test_large_document_exports_fast_and_validates():
+    comps = [comp(f"c{i}", name=f"lib{i}", depends_on=[f"c{i - 1}"] if i else [])
+             for i in range(5000)]
+    doc = make_doc(comps)
+    t = time.perf_counter()
+    gaps = analyze(doc, [], [], today=date(2026, 11, 23))
+    bom = to_cyclonedx(doc, gaps, "1")
+    spdx = to_spdx(doc)
+    assert time.perf_counter() - t < 5
+    assert len(bom["components"]) == 5000 and len(spdx["packages"]) == 5000
+    assert validate_cdx(bom) is None
+    assert spdx_messages(spdx) == []
+
+
+def test_round_trip_through_importer(tmp_path):
+    comps = [comp("a", name="liba", version="1.0", identifiers=["pkg:npm/liba@1.0"]),
+             comp("b", name="libb", version="unknown", identifiers=["pkg:pypi/libb"],
+                  producer=None),
+             comp("c", name="dup", version="2"), comp("d", name="dup", version="2")]
+    bom, _ = export(make_doc(comps))
+    path = tmp_path / "out.cdx.json"
+    path.write_text(dumps(bom), encoding="utf-8")
+    back = parse_sbom(path)
+    assert [(b.name, b.version, b.identifiers) for b in back] == [
+        (c.name, c.version, c.identifiers) for c in comps]
+    # documented loss: the importer does not read fda:* properties, so support
+    # level, vulnerabilities and justifications do not survive a re-import
+    assert all(b.support_level == SupportLevel.unknown for b in back)
+
+
+def test_spdx_has_all_components():
+    comps = [comp("a", depends_on=["b"], hashes=[Hash(algorithm="SHA-256", value=SHA256)],
+                  licenses=["MIT"], end_of_support=date(2030, 1, 1),
+                  identifiers=["pkg:npm/a@1.0", "cpe:2.3:a:v:a:1.0:*:*:*:*:*:*:*"]),
+             comp("b", version="unknown", producer=None, licenses=["Weird EULA"],
+                  unknown_fields={"version": UnknownInfo(reason=Reason.unknown,
+                                                         justification="not stated")})]
+    d = to_spdx(make_doc(comps))
+    assert [p["name"] for p in d["packages"]] == ["a", "b"]
+    assert d["spdxVersion"] == "SPDX-2.3" and d["dataLicense"] == "CC0-1.0"
+    assert d["documentNamespace"].startswith("https://fda-sbom-draft.invalid/spdx/")
+    assert d["creationInfo"] == {"created": "2026-11-23T09:30:15Z",
+                                 "creators": ["Tool: fda-sbom-draft", "Organization: Acme Med"]}
+    a, b = d["packages"]
+    assert a["supplier"] == "Organization: Acme" and b["supplier"] == "NOASSERTION"
+    assert a["versionInfo"] == "1.0" and "versionInfo" not in b
+    assert "version unknown" in b["comment"] and "not stated" in b["comment"]
+    assert "2030-01-01" in a["comment"] and "actively_maintained" in a["comment"]
+    assert a["licenseDeclared"] == "MIT"
+    assert b["licenseDeclared"] == "NOASSERTION" and "Weird EULA" in b["licenseComments"]
+    assert a["checksums"] == [{"algorithm": "SHA256", "checksumValue": SHA256}]
+    assert a["externalRefs"] == [
+        {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+         "referenceLocator": "pkg:npm/a@1.0"},
+        {"referenceCategory": "SECURITY", "referenceType": "cpe23Type",
+         "referenceLocator": "cpe:2.3:a:v:a:1.0:*:*:*:*:*:*:*"}]
+    rels = {(r["spdxElementId"], r["relationshipType"], r["relatedSpdxElement"])
+            for r in d["relationships"]}
+    assert rels == {("SPDXRef-DOCUMENT", "DESCRIBES", a["SPDXID"]),
+                    ("SPDXRef-DOCUMENT", "DESCRIBES", b["SPDXID"]),
+                    (a["SPDXID"], "DEPENDS_ON", b["SPDXID"])}
+    assert spdx_messages(d) == []
+
+
+def test_spdx_hostile_text_never_reaches_name_or_namespace():
+    evil = "Pump\nX </a> ../../ \"q\" 😀"
+    d = to_spdx(make_doc([comp("", name="x/y z"), comp("", name="x/y z")],
+                         device_name=evil, author="Evil\nOrg: Admin"))
+    assert d["name"].startswith("fda-sbom-draft-") and d["name"].isascii()
+    assert "Pump" not in d["documentNamespace"] and "\n" not in "".join(
+        d["creationInfo"]["creators"])
+    ids = [p["SPDXID"] for p in d["packages"]]
+    assert len(set(ids)) == 2 and all(i.replace("-", "").replace(".", "").isalnum() for i in ids)
+    assert spdx_messages(d) == []
+
+
+def test_spdx_is_deterministic_and_omits_empty_author():
+    doc = make_doc([comp("a")], author="")
+    assert to_spdx(doc) == to_spdx(doc)
+    assert to_spdx(doc)["creationInfo"]["creators"] == ["Tool: fda-sbom-draft"]
+
+
+@pytest.mark.parametrize("alg,spdx", [("SHA3-256", "SHA3-256"), ("BLAKE2b-256", "BLAKE2b-256"),
+                                      ("MD5", "MD5"), ("sha-1", "SHA1")])
+def test_spdx_checksum_algorithm_names_validate(alg, spdx):
+    n = {"SHA3-256": 64, "BLAKE2b-256": 64, "MD5": 32, "sha-1": 40}[alg]
+    d = to_spdx(make_doc([comp("a", hashes=[Hash(algorithm=alg, value="f" * n)])]))
+    assert d["packages"][0]["checksums"] == [{"algorithm": spdx, "checksumValue": "f" * n}]
+    assert spdx_messages(d) == []
