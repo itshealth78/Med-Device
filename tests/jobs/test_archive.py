@@ -1,6 +1,7 @@
 import gzip
 import io
 import os
+import shutil
 import stat
 import tarfile
 import warnings
@@ -464,9 +465,10 @@ def test_a_million_dot_entries_are_counted_against_max_files(tmp_path, area):
     assert not (area / "dest").exists()
 
 
-def test_repeated_dot_entry_counts_like_any_other_entry(tmp_path, area):
-    reject(tmp_path, area, "tar", [("dir", "./")] * 4, max_files=3)
-    assert len(extract(tmp_path, area, "tar", [("dir", "./")] * 3 + [], max_files=3)) == 0
+def test_repeated_dot_entries_are_bounded_by_their_own_counter(tmp_path, area):
+    assert extract(tmp_path, area, "tar", [("dir", "./")] * 1000) == []
+    shutil.rmtree(area / "dest")
+    reject(tmp_path, area, "tar", [("dir", "./")] * 1001)
 
 
 def test_small_pax_header_still_extracts(tmp_path, area):
@@ -858,12 +860,21 @@ def _deep(depth: int, leaf: bytes) -> bytes:
     return b"a/" * depth + leaf
 
 
+@pytest.mark.slow
 def test_19999_files_at_125_levels_extract_quickly_and_stay_inside(tmp_path, area):
+    _deep_ustar_roundtrip(tmp_path, area, 19_999)
+
+
+def test_3000_files_at_125_levels_extract_quickly_and_stay_inside(tmp_path, area):
+    _deep_ustar_roundtrip(tmp_path, area, 3_000)
+
+
+def _deep_ustar_roundtrip(tmp_path, area, count):
     prefix = (b"a/" * 77)[:-1]  # ustar prefix: 77 components, no extended header at all
-    headers = (_tar_header(b"a/" * 45 + b"%05d" % i, b"0", 0, prefix=prefix) for i in range(19_999))
+    headers = (_tar_header(b"a/" * 45 + b"%05d" % i, b"0", 0, prefix=prefix) for i in range(count))
     archive = _write_tgz(tmp_path / "a.tgz", [*headers, b"\0" * 1024])
     files, error, elapsed = _timed(archive, area / "dest")
-    assert error is None and len(files) == 19_999
+    assert error is None and len(files) == count
     assert elapsed < 10
     assert (area / "dest" / Path(prefix.decode()) / Path(("a/" * 45) + "00000")).is_file()
     assert sum(len(d) for _, d, _ in os.walk(area / "dest")) == 122  # each directory created once
@@ -914,9 +925,9 @@ def test_deep_pax_path_directories_extract_quickly(tmp_path, area):
 def test_directories_created_implicitly_count_against_the_cap(tmp_path, area):
     archive = build(tmp_path / "a.tar", "tar", [("file", "a/b/c/d/e.txt", b"x")])
     with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
-        extract_archive(archive, area / "dest", max_files=3)  # a, a/b, a/b/c, a/b/c/d + root
+        extract_archive(archive, area / "dest", max_dirs=3)  # a, a/b, a/b/c, a/b/c/d: four directories
     assert not (area / "dest").exists()
-    assert extract_archive(archive, area / "ok", max_files=4) == [Path("a/b/c/d/e.txt")]
+    assert extract_archive(archive, area / "ok", max_dirs=4) == [Path("a/b/c/d/e.txt")]
 
 
 @BOTH_FORMATS
@@ -951,10 +962,10 @@ def test_pax_size_and_sparse_overrides_are_refused_not_written_truncated(tmp_pat
     assert not (area / "dest").exists()
 
 
-def test_negative_pax_size_is_refused_as_unreadable(tmp_path, area):
+def test_negative_pax_size_is_refused(tmp_path, area):
     archive = _tar(tmp_path / "a.tar", _pax(b"x", b"pax", _record(b"size", b"-1")), _tiny_member(),
                    b"\0" * 1024, gz=False)
-    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
         extract_archive(archive, area / "dest")
     assert not (area / "dest").exists()
 
@@ -1017,3 +1028,245 @@ def test_a_single_extended_header_per_member_is_fine(tmp_path, area):
                    _pax(b"x", b"hdr", _record(b"path", b"one.txt")), _tiny_member(b"1"),
                    _pax(b"x", b"hdr", _record(b"path", b"two.txt")), _tiny_member(b"2"), b"\0" * 1024, gz=False)
     assert extract_archive(archive, area / "dest") == [Path("one.txt"), Path("two.txt")]
+
+
+# ----------------------- round 5: one extended header per member, payload scan, zip, caps
+
+def _seq(path: Path, *headers, member: bytes = None) -> Path:
+    """A tar of the given (kind, payload) headers followed by one regular member."""
+    chunks = [_pax(kind, b"hdr", payload) for kind, payload in headers]
+    chunks += [member if member is not None else _tiny_member(b"x"), b"\0" * 1024]
+    return _tar(path, *chunks, gz=False)
+
+
+X = lambda name: (b"x", _record(b"path", name))  # noqa: E731
+XL = lambda name: (b"x", _record(b"linkpath", name))  # noqa: E731
+XX = lambda name: (b"X", _record(b"path", name))  # noqa: E731
+L = lambda name: (b"L", name + b"\0")  # noqa: E731
+K = lambda name: (b"K", name + b"\0")  # noqa: E731
+G = lambda: (b"g", _record(b"comment", b"c"))  # noqa: E731
+
+
+@pytest.mark.parametrize("headers", [
+    [X(b"x1"), L(b"gnu"), X(b"x2")],
+    [L(b"l1"), X(b"x"), L(b"l2")],
+    [X(b"x1"), K(b"k"), X(b"x2")],
+    [L(b"l1"), K(b"k"), L(b"l2")],
+    [X(b"x1"), G(), X(b"x2")],
+    [L(b"l1"), G(), L(b"l2")],
+    [X(b"x1"), XX(b"x2")],
+    [XX(b"x1"), X(b"x2")],
+    [X(b"x1"), XX(b"x2"), X(b"x3")],
+    [L(b"long.txt"), X(b"pax.txt")],  # Python takes L, GNU tar takes the pax path
+    [L(b"l1"), XL(b"target"), L(b"l2")],
+    [X(b"a"), X(b"b")],
+    [L(b"a"), L(b"b")],
+    [K(b"a"), K(b"b")],
+    [K(b"a"), L(b"b")],
+])
+def test_more_than_one_per_member_header_is_refused(tmp_path, area, headers):
+    archive = _seq(tmp_path / "a.tar", *headers)
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+@pytest.mark.parametrize("headers, expected", [
+    ([L(b"long.txt")], "long.txt"),
+    ([X(b"pax.txt")], "pax.txt"),
+    ([K(b"linkname")], "a.txt"),  # a link name on a regular file changes nothing we write
+    ([G(), X(b"after-global.txt")], "after-global.txt"),
+    ([G()], "a.txt"),
+])
+def test_one_extended_header_per_member_is_accepted(tmp_path, area, headers, expected):
+    assert extract_archive(_seq(tmp_path / "a.tar", *headers), area / "dest") == [Path(expected)]
+
+
+def test_headers_for_different_members_do_not_add_up(tmp_path, area):
+    archive = _tar(tmp_path / "a.tar", _pax(b"L", b"hdr", b"one.txt\0"), _tiny_member(b"1"),
+                   _pax(b"x", b"hdr", _record(b"path", b"two.txt")), _tiny_member(b"2"), b"\0" * 1024, gz=False)
+    assert extract_archive(archive, area / "dest") == [Path("one.txt"), Path("two.txt")]
+
+
+@pytest.mark.parametrize("record", [(b"path", b"renamed"), (b"linkpath", b"target")])
+def test_a_global_header_with_path_or_linkpath_is_refused(tmp_path, area, record):
+    archive = _seq(tmp_path / "a.tar", (b"g", _record(*record)))
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(archive, area / "dest")
+
+
+@pytest.mark.parametrize("headers", [
+    [(b"x", _record(b"comment", b"c")), K(b"k"), (b"x", _record(b"GNU.sparse.realsize", b"512"))],
+    [X(b"a"), L(b"b"), (b"x", _record(b"size", b"3"))],
+    [(b"x", _record(b"size", b"3")), G(), X(b"b")],
+    [XX(b"a"), (b"x", _record(b"GNU.sparse.realsize", b"1"))],
+    [(b"x", _record(b"comment", b"c")), L(b"b"), (b"x", _record(b"size", b"1"))],
+])
+def test_split_extended_headers_cannot_smuggle_a_size_override(tmp_path, area, headers):
+    visible = _tar_header(b"visible.bin", b"0", 1536) + _pad(b"v" * 512) + _tar_header(b"HIDDEN.txt", b"0", 8) \
+        + _pad(b"hidden!!")
+    archive = _seq(tmp_path / "a.tar", *headers, member=visible)
+    with pytest.raises(UnsafeArchive):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+@pytest.mark.parametrize("payload, message", [
+    (_record(b"size", b"1"), "archive member type not allowed"),
+    (_record(b"GNU.sparse.name", b"a"), "archive member type not allowed"),
+    (_record(b"comment", b"c") + _record(b"GNU.sparse.major", b"1"), "archive member type not allowed"),
+    (b"12 comment=x", "archive unreadable or unsupported"),  # length beyond the payload, no newline
+    (b"11 comment=x\n", "archive unreadable or unsupported"),  # length does not match
+    (b"abc path=x\n", "archive unreadable or unsupported"),  # length is not a number
+    (b"9 nokey\n", "archive unreadable or unsupported"),  # no "="
+    (b"6 =abc\n", "archive unreadable or unsupported"),  # empty key
+])
+def test_the_pax_payload_scan_judges_records_on_its_own(payload, message):
+    with pytest.raises(UnsafeArchive, match=message):
+        archive_module._scan_pax(payload, len(payload), False)
+
+
+def test_the_pax_payload_scan_accepts_ordinary_records():
+    payload = _record(b"path", b"a/b.txt") + _record(b"mtime", b"1700000000.5") + _record(b"comment", b"size")
+    archive_module._scan_pax(payload, len(payload), False)  # "size" as a VALUE is fine
+    archive_module._scan_pax(b"", 0, True)
+
+
+@pytest.mark.parametrize("payload", [b"garbage", b"1 \n", b"99999999 x=y\n"])
+def test_a_malformed_extended_header_in_an_archive_is_unreadable(tmp_path, area, payload):
+    archive = _seq(tmp_path / "a.tar", (b"x", payload))
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+# -- zip
+
+def test_zip_entry_with_directory_attributes_but_a_file_name_is_refused(tmp_path, area):
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        info = zipfile.ZipInfo("manifest.txt")
+        info.external_attr = (stat.S_IFDIR | 0o755) << 16
+        zf.writestr(info, b"requests==2.0\n")
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_zip_directory_entry_carrying_data_is_refused(tmp_path, area):
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("d/", b"hidden payload")
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(path, area / "dest")
+
+
+def _eocd(entries: int, comment_len: int = 0) -> bytes:
+    import struct
+    return struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, min(entries, 0xFFFF), min(entries, 0xFFFF), 0, 0, comment_len)
+
+
+def test_zip_declaring_too_many_entries_is_refused_before_the_directory_is_parsed(tmp_path, area, monkeypatch):
+    import struct
+    start = b"PK\x03\x04" + b"\0" * 26
+    zip64 = struct.pack("<4sQHHLLQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, 500_000, 500_000, 0, 0)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(start), 1)
+    big = tmp_path / "zip64.zip"
+    big.write_bytes(start + zip64 + locator + _eocd(0xFFFF))
+    plain = tmp_path / "plain.zip"
+    plain.write_bytes(start + _eocd(60_001))
+
+    def boom(*a, **k):
+        raise AssertionError("ZipFile must not run")
+
+    monkeypatch.setattr(archive_module.zipfile, "ZipFile", boom)
+    for name, archive in (("zip64", big), ("plain", plain)):
+        with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+            extract_archive(archive, area / name)
+        assert not (area / name).exists()
+
+
+def test_a_normal_zip_passes_the_entry_precheck(tmp_path, area):
+    assert extract(tmp_path, area, "zip", [("file", "a.txt", b"x")]) == [Path("a.txt")]
+
+
+def test_a_failing_cleanup_does_not_replace_the_unsafe_archive_error(tmp_path, area, monkeypatch):
+    def boom(*a, **k):
+        raise MemoryError
+
+    monkeypatch.setattr(archive_module.shutil, "rmtree", boom)
+    archive = build(tmp_path / "a.tar", "tar", [("file", "../evil", b"x")])
+    with pytest.raises(UnsafeArchive, match="archive member name rejected"):
+        extract_archive(archive, area / "dest")
+    monkeypatch.undo()
+    shutil.rmtree(area / "dest")
+
+
+def test_memory_error_while_reading_is_reported_as_unsafe_archive(tmp_path, area, monkeypatch):
+    archive = build(tmp_path / "a.zip", "zip", [("file", "a.txt", b"x")])
+
+    def boom(*a, **k):
+        raise MemoryError
+
+    monkeypatch.setattr(archive_module.zipfile, "ZipFile", boom)
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+# -- cap semantics: files, unique directories, dots
+
+def _project_tar(path: Path, files: int, dirs: int) -> Path:
+    def chunks():
+        for d in range(dirs):
+            yield _tar_header(b"d%d/" % d, b"5", 0)
+        for f in range(files):
+            yield _tar_header(b"d%d/f%d" % (f % dirs, f), b"0", 0)
+        yield b"\0" * 1024
+    return _tar(path, *chunks(), gz=False)
+
+
+def test_15000_files_in_6000_directories_with_directory_entries_are_accepted(tmp_path, area):
+    files, error, elapsed = _timed(_project_tar(tmp_path / "a.tar", 15_000, 6_000), area / "dest")
+    assert error is None and len(files) == 15_000
+    assert elapsed < 10
+
+
+def test_zip_with_15000_files_and_6000_directory_entries_is_accepted(tmp_path, area):
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+        for d in range(6_000):
+            zf.writestr(f"d{d}/", b"")
+        for f in range(15_000):
+            zf.writestr(f"d{f % 6_000}/f{f}", b"")
+    files, error, elapsed = _timed(path, area / "dest")
+    assert error is None and len(files) == 15_000
+    assert elapsed < 10
+
+
+@pytest.mark.slow
+def test_20001_files_are_refused_and_20000_accepted(tmp_path, area):
+    files, error, _ = _timed(_project_tar(tmp_path / "ok.tar", 20_000, 1), area / "ok")
+    assert error is None and len(files) == 20_000
+    files, error, _ = _timed(_project_tar(tmp_path / "over.tar", 20_001, 1), area / "over")
+    assert str(error) == "archive limit exceeded"
+    assert not (area / "over").exists()
+
+
+@pytest.mark.slow
+def test_20001_unique_directories_are_refused_and_20000_accepted(tmp_path, area):
+    def dirs(count):
+        return _tar(tmp_path / f"d{count}.tar", *(_tar_header(b"d%d/" % i, b"5", 0) for i in range(count)),
+                    b"\0" * 1024, gz=False)
+
+    files, error, _ = _timed(dirs(20_000), area / "ok")
+    assert error is None and files == []
+    files, error, _ = _timed(dirs(20_001), area / "over")
+    assert str(error) == "archive limit exceeded"
+    assert not (area / "over").exists()
+
+
+def test_a_file_whose_path_is_already_an_implicit_directory_is_a_name_clash(tmp_path, area):
+    archive = build(tmp_path / "a.tar", "tar", [("file", "a/b/c", b"1"), ("file", "a/b", b"2")])
+    with pytest.raises(UnsafeArchive, match="archive member name rejected"):
+        extract_archive(archive, area / "dest")
