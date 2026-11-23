@@ -111,6 +111,8 @@ def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> lis
     A non-object entry is returned as None (malformed)."""
     seen = set() if seen is None else seen
     out: list[dict | None] = []
+    if items is not None and not isinstance(items, list):
+        return [None]  # present but wrong-shaped container: keep the hole visible
     for raw in _list(items):
         if not isinstance(raw, dict):
             out.append(None)
@@ -149,13 +151,13 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
                         for h in _list(raw.get("hashes"))) if h
         ]
         licenses: list[str] = []
-        for entry in _list(raw.get("licenses")):
-            entry = _dict(entry)
-            lic = entry.get("license")
+        for lic_entry in _list(raw.get("licenses")):
+            lic_entry = _dict(lic_entry)
+            lic = lic_entry.get("license")
             value = (
                 _str(_dict(lic).get("id")) or _str(_dict(lic).get("name"))
                 if lic is not None
-                else _str(entry.get("expression"))
+                else _str(lic_entry.get("expression"))
             )
             if value:
                 licenses.append(value)
@@ -191,7 +193,10 @@ def _spdx_supplier(value: object) -> str | None:
 def _parse_spdx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     spdx_to: dict[str, tuple[Component, str]] = {}
-    for index, entry in enumerate(_list(doc.get("packages"))):
+    packages = doc.get("packages")
+    if packages is not None and not isinstance(packages, list):
+        packages = [None]  # present but wrong-shaped: flagged placeholder
+    for index, entry in enumerate(_list(packages)):
         raw = _dict(entry)
         identifiers = []
         for ref in _list(raw.get("externalRefs")):

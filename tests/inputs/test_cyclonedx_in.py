@@ -211,3 +211,30 @@ def test_nameless_components_in_different_files_stay_distinct(tmp_path):
     b = parse_sbom(_write(tmp_path / "b", _cdx([{"version": "1"}]), "two.cdx.json"))
     merged, _ = merge(a + b)
     assert len(merged) == 2
+
+
+def test_non_list_components_is_flagged_not_empty(tmp_path):
+    (comp,) = parse_sbom(_write(tmp_path, _cdx("nope")))
+    assert comp.name == "unnamed-t-cdx-0"
+    assert comp.unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_non_list_spdx_packages_is_flagged_not_empty(tmp_path):
+    p = _write(tmp_path, {"spdxVersion": "SPDX-2.3", "packages": "x"}, "s.spdx.json")
+    (comp,) = parse_sbom(p)
+    assert comp.unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_non_list_nested_components_is_flagged(tmp_path):
+    comps = parse_sbom(_write(tmp_path, _cdx([{"name": "p", "version": "1", "components": "x"}])))
+    assert [c.name for c in comps] == ["p", "unnamed-t-cdx-1"]
+    assert comps[1].unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_non_list_dependencies_and_relationships_do_not_crash(tmp_path):
+    cdx = parse_sbom(_write(tmp_path, _cdx([{"name": "a", "version": "1"}], dependencies="x")))
+    assert [c.name for c in cdx] == ["a"]
+    spdx = parse_sbom(_write(tmp_path, {"spdxVersion": "SPDX-2.3", "relationships": 5,
+                                        "packages": [{"name": "a", "versionInfo": "1"}]},
+                             "s.spdx.json"))
+    assert [c.name for c in spdx] == ["a"]
