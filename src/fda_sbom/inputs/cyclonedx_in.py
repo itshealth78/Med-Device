@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from fda_sbom.inputs.errors import UnsupportedFormat
-from fda_sbom.inputs.sanitize import is_url, safe_purl, safe_text
+from fda_sbom.inputs.sanitize import MAX_INPUT, is_url, safe_purl, safe_text
 from fda_sbom.model import Component, Confidence, Hash, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
 
@@ -87,9 +87,10 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
                      else "name not stated in the source SBOM")
     if name_s is not None and is_url(name_s):
         name_s, justification = None, "name was a URL in the source and is not imported"
-    elif name_s is not None and (
-            "://" in name_s or re.search(r"[^@\s/]+:[^@\s]*@|^[^@/\s]+@[^:/\s]+:", name_s)):
-        name_s = safe_text(name_s)  # credentials embedded in a longer name
+    elif name_s is not None and len(name_s) > MAX_INPUT:
+        name_s, justification = None, "name exceeded the length limit and was not imported"
+    elif name_s is not None:
+        name_s = safe_text(name_s, MAX_INPUT)  # a no-op unless it embeds a URL or credentials
     if name_s is None:
         name_s = placeholder
         unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=justification)

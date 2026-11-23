@@ -363,3 +363,55 @@ def test_cyclonedx_double_encoded_qualifier_dropped(tmp_path):
                             "pkg:generic/a@1?m=https%253A%252F%252Fuser%253Apw%2540h%252Fx%253Ftoken"})
     _assert_no_secrets(comps)
     assert comps[0].identifiers == ["pkg:generic/a@1"]
+
+
+import time
+
+BIG = "a:" * 20000
+
+
+def _timed(fn):
+    start = time.monotonic()
+    result = fn()
+    assert time.monotonic() - start < 1.0
+    return result
+
+
+def test_cyclonedx_huge_cpe_is_dropped_quickly_and_flagged(tmp_path):
+    (c,) = _timed(lambda: _one(tmp_path, {"name": "a", "cpe": BIG}))
+    assert c.identifiers == []
+    assert "identifiers" in c.unknown_fields
+
+
+def test_cyclonedx_huge_purl_is_dropped_quickly_and_flagged(tmp_path):
+    (c,) = _timed(lambda: _one(tmp_path, {"name": "a", "purl": "pkg:generic/" + BIG}))
+    assert c.identifiers == []
+    assert "identifiers" in c.unknown_fields
+
+
+def test_cyclonedx_huge_name_becomes_flagged_placeholder_quickly(tmp_path):
+    (c,) = _timed(lambda: _one(tmp_path, {"name": BIG}))
+    assert c.name == "unnamed-s-cdx-0"
+    assert c.unknown_fields["name"].justification == (
+        "name exceeded the length limit and was not imported")
+
+
+def test_spdx_huge_external_ref_is_dropped_quickly_and_flagged(tmp_path):
+    path = tmp_path / "s.spdx.json"
+    path.write_text(json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{
+        "name": "a", "externalRefs": [{"referenceType": "cpe23Type", "referenceLocator": BIG}]}]}))
+    (c,) = _timed(lambda: parse_sbom(path))
+    assert c.identifiers == []
+    assert "identifiers" in c.unknown_fields
+
+
+def test_cyclonedx_empty_user_credential_namespace_dropped(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl": "pkg:generic/:pw@h/a@1"})
+    _assert_no_secrets(comps)
+    assert comps[0].identifiers == []
+
+
+def test_cyclonedx_free_text_with_empty_user_credentials_scrubbed(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "supplier": {"name": "Acme :pw@h.example"}})
+    _assert_no_secrets(comps)
+    assert comps[0].producer == "Acme h.example"

@@ -1,4 +1,5 @@
 import pytest
+from urllib.parse import quote
 
 from fda_sbom.inputs.sanitize import safe_purl, safe_text
 
@@ -42,3 +43,50 @@ def test_safe_purl_leaves_benign_identifiers_byte_identical(purl):
 ])
 def test_safe_purl_drops_tainted_parts(purl, expected):
     assert safe_purl(purl) == expected
+
+
+@pytest.mark.parametrize("text", ["a@b.com", "<a@b.com>", "Contact: sales@acme.com",
+                                  "Who?", "Acme Corp. (see #1)", ">=1.0 #comment"])
+def test_safe_text_ordinary_tokens_unchanged_after_hardening(text):
+    assert safe_text(text) == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("x :pw@h.example y", "x h.example y"),
+    ("x user:@h.example y", "x h.example y"),
+    ("x user:p/w@h.example y", "x h.example y"),
+    ("x user:p+w@h.example y", "x h.example y"),
+    ("x TOKEN@github.com/org/repo y", "x github.com/org/repo y"),
+    ("x host.example/path?token=x y", "x host.example/path y"),
+])
+def test_safe_text_scrubs_credential_shapes(text, expected):
+    assert safe_text(text) == expected
+
+
+@pytest.mark.parametrize("purl", [
+    "pkg:generic/:pw@h/a@1",
+    "pkg:generic/user:p/w@h/a@1",
+    "pkg:generic/user:p+w@h/a@1",
+    "pkg:generic/user:@h/a@1",
+    "pkg:generic/a@1?x=u%252525252525253Apw%252525252525252540h",
+])
+def test_safe_purl_drops_more_credential_shapes(purl):
+    assert safe_purl(purl) in ("", "pkg:generic/a@1")
+    assert "pw" not in safe_purl(purl)
+
+
+@pytest.mark.parametrize("levels, expected", [(6, "pkg:generic/a@1"), (7, "pkg:generic/a@1")])
+def test_safe_purl_encoding_nested_beyond_the_decode_bound_is_dropped(levels, expected):
+    nested = "x y"  # the space makes every level change the text
+    for _ in range(levels):
+        nested = quote(nested, safe="")
+    assert safe_purl("pkg:generic/a@1?x=" + nested) == expected
+
+
+def test_safe_purl_oversized_identifier_dropped():
+    assert safe_purl("pkg:generic/" + "a:" * 20000) == ""
+
+
+def test_safe_text_oversized_input_truncated_with_ellipsis():
+    out = safe_text("a:" * 20000)
+    assert len(out) == 200 and out.endswith("…")
