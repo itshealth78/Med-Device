@@ -3,15 +3,29 @@ from datetime import date
 from fda_sbom.enrich.clients import (
     VULN_ID_PATTERN,
     KevClient,
-    LookupFailed,
     SupportClient,
     VulnClient,
+    split_purl_version,
+    support_slug,
 )
 from fda_sbom.model import Component, Reason, UnknownInfo, Vulnerability
 
 _NO_IDENTIFIER = "no package identifier available for vulnerability lookup"
 _IDS_DROPPED = ("vulnerability identifier(s) from the lookup service did not match "
                 "the expected format and were discarded")
+_VERSION_DIFFERS = "purl version differs from component version; results are for the component version"
+_NO_PRODUCT = "no known product mapping for support status"
+
+# purl types of language libraries: a name match against endoflife.date products would be a coincidence
+_LIBRARY_PURL_TYPES = {"npm", "pypi", "cargo", "maven", "golang", "nuget", "gem", "composer",
+                       "cocoapods", "hex", "pub"}
+
+
+def _support_allowed(c: Component) -> bool:
+    for i in c.identifiers:
+        if i.startswith("pkg:") and i[4:].split("/", 1)[0].lower() in _LIBRARY_PURL_TYPES:
+            return False
+    return support_slug(c.name) is not None
 
 
 def _purl(component: Component) -> str | None:
@@ -32,7 +46,7 @@ def enrich(components: list[Component], vuln: VulnClient, kev: KevClient,
             return None
         try:
             return any(kev.is_known_exploited(i) for i in ids)
-        except LookupFailed:
+        except Exception:  # one component's failure must not stop the run; never echo str(exc)
             kev_failed = True
             return None
 
@@ -48,17 +62,27 @@ def enrich(components: list[Component], vuln: VulnClient, kev: KevClient,
             if status.get("vuln") != "ok":
                 _enrich_vulns(c, vuln, kev_lookup, today)
             if status.get("support") != "ok":
-                try:
-                    info = support.lookup(c.name, c.version)
-                except LookupFailed:
-                    status["support"] = "failed"
-                else:
-                    if info is not None:
-                        c.support_level = info.level
-                        c.end_of_support = info.end_of_support
-                    status["support"] = "ok"
+                _enrich_support(c, support)
         result.append(c)
     return result
+
+
+def _enrich_support(c: Component, support: SupportClient) -> None:
+    if not _support_allowed(c):
+        c.lookup_status["support"] = "not_run"
+        c.unknown_fields["support_lookup"] = UnknownInfo(reason=Reason.unknown,
+                                                         justification=_NO_PRODUCT)
+        return
+    try:
+        info = support.lookup(c.name, c.version)
+    except Exception:  # never echo str(exc)
+        c.lookup_status["support"] = "failed"
+        return
+    c.unknown_fields.pop("support_lookup", None)
+    if info is not None:
+        c.support_level = info.level
+        c.end_of_support = info.end_of_support
+    c.lookup_status["support"] = "ok"
 
 
 def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> None:
@@ -70,7 +94,7 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
         return
     try:
         records = vuln.lookup(purl, c.version)
-    except LookupFailed:
+    except Exception:  # never echo str(exc)
         c.lookup_status["vuln"] = "failed"
         return
     dropped = 0
@@ -95,7 +119,12 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
         else:
             known[record.id] = len(c.vulnerabilities)
             c.vulnerabilities.append(new)
-    c.unknown_fields.pop("vuln_lookup", None)
+    purl_version = split_purl_version(purl)[1]
+    if purl_version is not None and purl_version != c.version:
+        c.unknown_fields["vuln_lookup"] = UnknownInfo(reason=Reason.unknown,
+                                                      justification=_VERSION_DIFFERS)
+    else:
+        c.unknown_fields.pop("vuln_lookup", None)
     if dropped:
         c.unknown_fields["vuln_ids_dropped"] = UnknownInfo(
             reason=Reason.unknown, justification=f"{dropped} {_IDS_DROPPED}")

@@ -18,7 +18,7 @@ from fda_sbom.enrich.enrich import enrich
 from fda_sbom.model import Component, Reason, SupportLevel, UnknownInfo, Vulnerability
 
 TODAY = date(2026, 11, 23)
-PURL = "pkg:pypi/requests"
+PURL = "pkg:generic/openssl"
 
 
 class FakeVuln:
@@ -55,7 +55,7 @@ class FakeSupport:
 
 
 def comp(**kw):
-    base = dict(name="requests", version="2.0.0", identifiers=[PURL])
+    base = dict(name="openssl", version="2.0.0", identifiers=[PURL])
     base.update(kw)
     return Component(**base)
 
@@ -144,6 +144,55 @@ def test_no_purl_component_not_run_with_flag():
     assert c.lookup_status["support"] == "ok"  # name-based support lookup still runs
 
 
+class Boom:
+    def lookup(self, identifier, version):
+        if identifier.endswith("bad"):
+            raise RuntimeError("secret detail")
+        return []
+
+
+def test_unexpected_client_exception_fails_only_that_component():
+    bad = comp(name="bad", identifiers=["pkg:generic/bad"])
+    out = run([bad, comp()], Boom(), support=FakeSupport(fail=True))
+    assert out[0].lookup_status["vuln"] == "failed"
+    assert out[1].lookup_status == {"vuln": "ok", "support": "failed"}
+    assert "secret" not in out[0].model_dump_json()
+
+
+def test_purl_version_mismatch_flagged_and_match_not():
+    vuln = FakeVuln()
+    [c] = run([comp(identifiers=["pkg:generic/openssl@2.0.1"])], vuln)
+    assert vuln.calls == [("pkg:generic/openssl@2.0.1", "2.0.0")]
+    assert c.unknown_fields["vuln_lookup"] == UnknownInfo(
+        reason=Reason.unknown,
+        justification="purl version differs from component version; results are for the component version")
+    [c] = run([comp(identifiers=["pkg:generic/openssl@2.0.0"])])
+    assert "vuln_lookup" not in c.unknown_fields
+    [c] = run([comp()])
+    assert "vuln_lookup" not in c.unknown_fields
+
+
+@pytest.mark.parametrize("name, purls", [
+    ("acme-infusion-pump-fw", []),
+    ("redis", ["pkg:npm/redis"]),
+    ("redis", ["pkg:pypi/redis"]),
+])
+def test_support_not_looked_up_for_unmapped_or_library_components(name, purls):
+    support = FakeSupport()
+    [c] = run([comp(name=name, identifiers=purls)], support=support)
+    assert support.calls == []
+    assert c.lookup_status["support"] == "not_run"
+    assert c.unknown_fields["support_lookup"] == UnknownInfo(
+        reason=Reason.unknown, justification="no known product mapping for support status")
+
+
+def test_support_looked_up_for_generic_redis_and_unpurled_component():
+    support = FakeSupport()
+    run([comp(name="redis", identifiers=["pkg:generic/redis"]), comp(name="Node.js", identifiers=[])],
+        support=support)
+    assert support.calls == [("redis", "2.0.0"), ("Node.js", "2.0.0")]
+
+
 def test_idempotent_and_no_duplicate_vulns():
     vuln = FakeVuln([VulnRecord(id="CVE-1", source="OSV")])
     first = run([comp()], vuln)
@@ -200,11 +249,16 @@ def test_osv_request_privacy_and_parse():
     assert req.headers["user-agent"] == USER_AGENT == "fda-sbom-draft/0.1"
 
 
-def test_osv_omits_version_when_purl_has_one():
+@pytest.mark.parametrize("purl, sent", [
+    ("pkg:npm/%40a/b@1.2.3?arch=x#sub/path", "pkg:npm/%40a/b"),
+    ("pkg:pypi/foo@1.2.4", "pkg:pypi/foo"),
+    ("pkg:pypi/foo", "pkg:pypi/foo"),
+    ("pkg:pypi/foo?arch=x86", "pkg:pypi/foo"),
+])
+def test_osv_always_sends_versionless_purl_and_component_version(purl, sent):
     seen = []
-    client_for(OsvClient, lambda r: seen.append(r) or json_response({})).lookup(
-        "pkg:npm/%40a/b@1.2.3?arch=x", "1.2.3")
-    assert json.loads(seen[0].content) == {"package": {"purl": "pkg:npm/%40a/b@1.2.3?arch=x"}}
+    client_for(OsvClient, lambda r: seen.append(r) or json_response({})).lookup(purl, "1.2.3")
+    assert json.loads(seen[0].content) == {"package": {"purl": sent}, "version": "1.2.3"}
 
 
 def test_osv_empty_object_is_zero_vulns():
@@ -224,6 +278,8 @@ def _raise_timeout(request):
     lambda r: json_response({"vulns": "x"}),
     lambda r: json_response({"vulns": [{"id": 5}]}),
     lambda r: json_response({"vulns": [], "next_page_token": "t"}),
+    lambda r: json_response({"message": "oops"}),
+    lambda r: httpx.Response(200, content=b"[" * 400_000),
     lambda r: httpx.Response(200, content=b"{" + b" " * (MAX_RESPONSE_BYTES + 1) + b"}"),
     lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"}),
 ])
@@ -235,7 +291,7 @@ def test_osv_failure_modes_raise_lookup_failed(handler):
 
 # ------------------------------------------------------------------- KEV
 
-KEV_BODY = {"vulnerabilities": [{"cveID": "CVE-2024-1"}, {"cveID": "bad id"}, {"x": 1}, "junk"]}
+KEV_BODY = {"count": 1, "vulnerabilities": [{"cveID": "CVE-2024-1"}, {"cveID": "bad id"}, {"x": 1}, "junk"]}
 
 
 def test_kev_lookup_and_request_shape():
@@ -282,6 +338,11 @@ def test_kev_failure_is_not_cached():
     lambda r: httpx.Response(200, content=b"<html>"),
     lambda r: json_response({"vulnerabilities": {}}),
     lambda r: json_response([]),
+    lambda r: json_response({"count": 1, "vulnerabilities": []}),
+    lambda r: json_response({"count": 1, "vulnerabilities": [{"cveId": "CVE-2024-1"}]}),
+    lambda r: json_response({"count": 3, "vulnerabilities": [{"cveID": "CVE-2024-1"}]}),
+    lambda r: json_response({"vulnerabilities": [{"cveID": "CVE-2024-1"}]}),
+    lambda r: json_response({"count": "1", "vulnerabilities": [{"cveID": "CVE-2024-1"}]}),
     lambda r: httpx.Response(200, content=b"[" + b" " * (MAX_RESPONSE_BYTES + 1) + b"]"),
     lambda r: httpx.Response(301, headers={"location": "https://evil.example/"}),
 ])
@@ -303,7 +364,7 @@ def test_eol_request_sends_only_product_slug():
     seen = []
     client_for(EndOfLifeClient, lambda r: seen.append(r) or json_response([]), clock=CLOCK).lookup(
         "Node JS", "20.1.0")
-    assert str(seen[0].url) == "https://endoflife.date/api/node-js.json"
+    assert str(seen[0].url) == "https://endoflife.date/api/nodejs.json"
     assert seen[0].content == b"" and seen[0].headers["user-agent"] == USER_AGENT
 
 
@@ -321,26 +382,34 @@ def test_eol_mapping(eol, level, end):
 
 def test_eol_longest_prefix_cycle_wins():
     cycles = [{"cycle": "10", "eol": "2030-01-01"}, {"cycle": "10.4", "eol": "2020-01-01"}]
-    assert eol_client(cycles).lookup("x", "10.4.3").end_of_support == date(2020, 1, 1)
+    assert eol_client(cycles).lookup("python", "10.4.3").end_of_support == date(2020, 1, 1)
 
 
 def test_eol_cycle_must_match_on_a_version_boundary():
-    assert eol_client([{"cycle": "1", "eol": False}]).lookup("x", "10.0") is None
-    assert eol_client([{"cycle": "1", "eol": False}]).lookup("x", "v1.2").level == \
+    assert eol_client([{"cycle": "1", "eol": False}]).lookup("python", "10.0") is None
+    assert eol_client([{"cycle": "1", "eol": False}]).lookup("python", "v1.2").level == \
         SupportLevel.actively_maintained
 
 
 def test_eol_no_cycle_match_is_none_not_failure():
-    assert eol_client([{"cycle": "9", "eol": False}]).lookup("x", "10.4.3") is None
+    assert eol_client([{"cycle": "9", "eol": False}]).lookup("python", "10.4.3") is None
 
 
 def test_eol_invalid_date_is_none():
-    assert eol_client([{"cycle": "1", "eol": "2020-13-45"}]).lookup("x", "1.0") is None
-    assert eol_client([{"cycle": "1", "eol": "soon"}]).lookup("x", "1.0") is None
+    assert eol_client([{"cycle": "1", "eol": "2020-13-45"}]).lookup("python", "1.0") is None
+    assert eol_client([{"cycle": "1", "eol": "soon"}]).lookup("python", "1.0") is None
 
 
-def test_eol_unknown_product_404_is_none_not_failure():
-    assert eol_client({}, status=404).lookup("somelib", "1.0") is None
+def test_eol_allow_listed_product_404_is_failure():
+    with pytest.raises(LookupFailed):
+        eol_client({}, status=404).lookup("python", "3.9")
+
+
+def test_eol_unlisted_name_makes_no_request():
+    def boom(request):
+        raise AssertionError("request made")
+
+    assert client_for(EndOfLifeClient, boom, clock=CLOCK).lookup("acme-infusion-pump-fw", "2.1") is None
 
 
 def test_eol_unusable_name_makes_no_request():
