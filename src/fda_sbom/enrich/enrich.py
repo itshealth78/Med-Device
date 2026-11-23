@@ -21,16 +21,20 @@ _LIBRARY_PURL_TYPES = {"npm", "pypi", "cargo", "maven", "golang", "nuget", "gem"
                        "cocoapods", "hex", "pub"}
 
 
+def _is_purl(identifier: str) -> bool:
+    return identifier[:4].lower() == "pkg:"  # scheme and type are case-insensitive per the purl spec
+
+
 def _support_allowed(c: Component) -> bool:
     for i in c.identifiers:
-        if i.startswith("pkg:") and i[4:].split("/", 1)[0].lower() in _LIBRARY_PURL_TYPES:
+        if _is_purl(i) and i[4:].split("/", 1)[0].lower() in _LIBRARY_PURL_TYPES:
             return False
     return support_slug(c.name) is not None
 
 
 def _purl(component: Component) -> str | None:
     # OSV needs an ecosystem, which only a purl carries; CPEs and names are never guessed into one.
-    return next((i for i in component.identifiers if i.startswith("pkg:")), None)
+    return next((i for i in component.identifiers if _is_purl(i)), None)
 
 
 def enrich(components: list[Component], vuln: VulnClient, kev: KevClient,

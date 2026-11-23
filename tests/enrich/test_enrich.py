@@ -12,6 +12,7 @@ from fda_sbom.enrich.clients import (
     LookupFailed,
     OsvClient,
     SupportInfo,
+    split_purl_version,
     VulnRecord,
 )
 from fda_sbom.enrich.enrich import enrich
@@ -184,6 +185,34 @@ def test_support_not_looked_up_for_unmapped_or_library_components(name, purls):
     assert c.lookup_status["support"] == "not_run"
     assert c.unknown_fields["support_lookup"] == UnknownInfo(
         reason=Reason.unknown, justification="no known product mapping for support status")
+
+
+@pytest.mark.parametrize("purl", ["PKG:npm/redis", "pkg:NPM/redis"])
+def test_support_exclusion_is_case_insensitive_for_purl(purl):
+    support = FakeSupport()
+    [c] = run([comp(name="redis", identifiers=[purl])], support=support)
+    assert support.calls == []
+    assert "support_lookup" in c.unknown_fields
+
+
+def test_uppercase_generic_purl_is_allowed_for_support():
+    support = FakeSupport()
+    run([comp(name="redis", identifiers=["PKG:generic/redis"])], support=support)
+    assert support.calls == [("redis", "2.0.0")]
+
+
+def test_uppercase_purl_is_used_for_vuln_lookup_and_sent_versionless():
+    vuln = FakeVuln()
+    [c] = run([comp(version="1.0", identifiers=["PKG:pypi/foo@1.0"])], vuln)
+    assert vuln.calls == [("PKG:pypi/foo@1.0", "1.0")]
+    assert c.lookup_status["vuln"] == "ok"
+    seen = []
+    client_for(OsvClient, lambda r: seen.append(r) or json_response({})).lookup("PKG:pypi/foo@1.0", "1.0")
+    assert json.loads(seen[0].content) == {"package": {"purl": "PKG:pypi/foo"}, "version": "1.0"}
+
+
+def test_split_purl_version_keeps_case_and_namespace():
+    assert split_purl_version("PKG:npm/%40types/node@1.0") == ("PKG:npm/%40types/node", "1.0")
 
 
 def test_support_looked_up_for_generic_redis_and_unpurled_component():
