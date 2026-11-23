@@ -1,0 +1,20 @@
+Metadata-Version: 2.4
+Name: fda-sbom
+Version: 0.1.0
+Summary: Drafts FDA-ready SBOM packages for medical device makers
+Requires-Python: >=3.12
+Requires-Dist: fastapi
+Requires-Dist: uvicorn
+Requires-Dist: pydantic>=2
+Requires-Dist: jinja2
+Requires-Dist: httpx
+Requires-Dist: cyclonedx-python-lib[validation]
+Requires-Dist: spdx-tools
+Requires-Dist: anthropic
+Requires-Dist: google-genai
+Requires-Dist: pypdf
+Requires-Dist: openpyxl
+Requires-Dist: argon2-cffi
+Requires-Dist: python-multipart
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"

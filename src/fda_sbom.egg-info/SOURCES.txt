@@ -1,0 +1,9 @@
+pyproject.toml
+src/fda_sbom/__init__.py
+src/fda_sbom/model.py
+src/fda_sbom.egg-info/PKG-INFO
+src/fda_sbom.egg-info/SOURCES.txt
+src/fda_sbom.egg-info/dependency_links.txt
+src/fda_sbom.egg-info/requires.txt
+src/fda_sbom.egg-info/top_level.txt
+tests/test_model.py
