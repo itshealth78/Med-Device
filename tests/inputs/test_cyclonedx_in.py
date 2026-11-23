@@ -83,7 +83,7 @@ def test_malformed_json_raises_not_crashes(tmp_path):
 @pytest.mark.parametrize("body", [
     "[]",
     '{"bomFormat": "CycloneDX", "components": "nope"}',
-    '{"bomFormat": "CycloneDX", "components": [42, {"name": ""}]}',
+    '{"bomFormat": "CycloneDX", "components": [42]}',
     '{"spdxVersion": "SPDX-2.3", "packages": [{"name": 5}]}',
 ])
 def test_hostile_shapes_raise_unsupported(tmp_path, body):
@@ -98,3 +98,82 @@ def test_binary_file_raises(tmp_path):
     p.write_bytes(b"\xff\xfe\x00\x01")
     with pytest.raises(UnsupportedFormat):
         parse_sbom(p)
+
+
+def _write(tmp_path, doc, name="t.cdx.json"):
+    p = tmp_path / name
+    p.write_text(json.dumps(doc))
+    return p
+
+
+def _cdx(components, **extra):
+    return {"bomFormat": "CycloneDX", "components": components, **extra}
+
+
+def test_nested_cyclonedx_components_imported(tmp_path):
+    p = _write(tmp_path, _cdx([
+        {"name": "parent", "version": "1", "components": [
+            {"name": "child", "version": "2", "components": [
+                {"name": "grandchild", "version": "3"}]}]},
+        {"name": "sibling", "version": "4"},
+    ]))
+    comps = parse_sbom(p)
+    assert [c.name for c in comps] == ["parent", "child", "grandchild", "sibling"]
+
+
+def test_deep_nesting_is_depth_limited_not_a_crash(tmp_path):
+    node = {"name": "leaf", "version": "1"}
+    for i in range(60):
+        node = {"name": f"n{i}", "version": "1", "components": [node]}
+    comps = parse_sbom(_write(tmp_path, _cdx([node])))
+    assert 1 < len(comps) < 61
+
+
+def test_cyclic_dependency_graph_does_not_hang(tmp_path):
+    p = _write(tmp_path, _cdx(
+        [{"bom-ref": "a", "name": "a", "version": "1", "components": [
+            {"bom-ref": "a", "name": "a-inner", "version": "1"}]},
+         {"bom-ref": "b", "name": "b", "version": "1"}],
+        dependencies=[{"ref": "a", "dependsOn": ["a", "b"]},
+                      {"ref": "b", "dependsOn": ["a"]}],
+    ))
+    comps = parse_sbom(p)
+    assert len(comps) == 3
+
+
+def test_spdx_noassertion_version_becomes_unknown(tmp_path):
+    p = _write(tmp_path, {"spdxVersion": "SPDX-2.3",
+                          "packages": [{"SPDXID": "SPDXRef-x", "name": "x",
+                                        "versionInfo": "NOASSERTION"}]}, "t.spdx.json")
+    (comp,) = parse_sbom(p)
+    assert comp.version == "unknown"
+    assert comp.unknown_fields["version"].reason == Reason.unknown
+
+
+def test_nameless_component_gets_placeholder_and_others_load(tmp_path):
+    p = _write(tmp_path, _cdx([
+        {"bom-ref": "ref-1", "version": "1"},
+        {"name": "", "version": "1", "purl": "pkg:generic/zed@1"},
+        {"version": "1"},
+        {"name": "ok", "version": "2"},
+    ]))
+    comps = parse_sbom(p)
+    assert [c.name for c in comps] == ["ref-1", "pkg:generic/zed@1", "unnamed-2", "ok"]
+    for c in comps[:3]:
+        assert c.unknown_fields["name"].reason == Reason.unknown
+        assert c.unknown_fields["name"].justification
+    assert "name" not in comps[3].unknown_fields
+
+
+def test_numeric_version_coerced(tmp_path):
+    (comp,) = parse_sbom(_write(tmp_path, _cdx([{"name": "n", "version": 3}])))
+    assert comp.version == "3"
+    assert "version" not in comp.unknown_fields
+
+
+def test_bad_hash_entries_skipped(tmp_path):
+    p = _write(tmp_path, _cdx([{"name": "n", "version": "1", "hashes": [
+        {"alg": "SHA-256"}, {"content": "abc"},
+        {"alg": "SHA-1", "content": "def"}]}]))
+    (comp,) = parse_sbom(p)
+    assert [(h.algorithm, h.value) for h in comp.hashes] == [("SHA-1", "def")]

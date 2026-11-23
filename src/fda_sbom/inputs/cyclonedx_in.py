@@ -52,10 +52,26 @@ def _dict(value: object) -> dict:
     return value
 
 
+def _version(value: object) -> str | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    version = _str(value)
+    if version is not None and version.upper() in ("NOASSERTION", "NONE"):
+        return None
+    return version
+
+
 def _build(name: object, version: object, producer: str | None, identifiers: list[str],
-           hashes: list[Hash], licenses: list[str], detail: str) -> Component:
-    version_s = _str(version)
+           hashes: list[Hash], licenses: list[str], detail: str,
+           fallback_name: str) -> Component:
+    version_s = _version(version)
     unknown: dict[str, UnknownInfo] = {}
+    name_s = _str(name)
+    if name_s is None:
+        name_s = fallback_name
+        unknown["name"] = UnknownInfo(
+            reason=Reason.unknown, justification="name not stated in the source SBOM"
+        )
     if version_s is None:
         unknown["version"] = UnknownInfo(
             reason=Reason.unknown, justification="version not stated in the source SBOM"
@@ -65,7 +81,7 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
             reason=Reason.unknown, justification="supplier not stated in the source SBOM"
         )
     return Component(
-        name=_str(name) or "",
+        name=name_s,
         producer=producer,
         version=version_s or "unknown",
         identifiers=identifiers,
@@ -80,12 +96,37 @@ def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+MAX_DEPTH = 20
+
+
+def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> list[dict]:
+    """Components in document order with nested components following their parent.
+    Depth is bounded and each object is visited once, so hostile nesting cannot
+    hang or exhaust the stack; anything deeper than MAX_DEPTH is not imported."""
+    seen = set() if seen is None else seen
+    out: list[dict] = []
+    for raw in _list(items):
+        raw = _dict(raw)
+        if id(raw) in seen:
+            continue
+        seen.add(id(raw))
+        out.append(raw)
+        if depth < MAX_DEPTH:
+            out.extend(_flatten(raw.get("components"), depth + 1, seen))
+    return out
+
+
+def _hash(algorithm: object, value: object) -> Hash | None:
+    if isinstance(algorithm, str) and isinstance(value, str) and algorithm and value:
+        return Hash(algorithm=algorithm, value=value)
+    return None
+
+
 def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     ref_to_id: dict[str, str] = {}
     by_ref: dict[str, Component] = {}
-    for raw in _list(doc.get("components")):
-        raw = _dict(raw)
+    for index, raw in enumerate(_flatten(doc.get("components"))):
         producer = None
         for key in ("supplier", "manufacturer"):
             if raw.get(key) is not None:
@@ -96,8 +137,8 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
             producer = _str(raw.get("publisher"))
         identifiers = [i for i in (_str(raw.get("purl")), _str(raw.get("cpe"))) if i]
         hashes = [
-            Hash(algorithm=str(_dict(h).get("alg", "")), value=str(_dict(h).get("content", "")))
-            for h in _list(raw.get("hashes"))
+            h for h in (_hash(_dict(h).get("alg"), _dict(h).get("content"))
+                        for h in _list(raw.get("hashes"))) if h
         ]
         licenses: list[str] = []
         for entry in _list(raw.get("licenses")):
@@ -111,7 +152,8 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
             if value:
                 licenses.append(value)
         comp = _build(raw.get("name"), raw.get("version"), producer, identifiers,
-                      hashes, _dedupe(licenses), detail)
+                      hashes, _dedupe(licenses), detail,
+                      _str(raw.get("bom-ref")) or (identifiers[0] if identifiers else f"unnamed-{index}"))
         ref = _str(raw.get("bom-ref"))
         if ref:
             ref_to_id[ref] = identity_key(comp.name, comp.producer, comp.identifiers)
@@ -141,7 +183,7 @@ def _spdx_supplier(value: object) -> str | None:
 def _parse_spdx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     spdx_to: dict[str, tuple[Component, str]] = {}
-    for raw in _list(doc.get("packages")):
+    for index, raw in enumerate(_list(doc.get("packages"))):
         raw = _dict(raw)
         identifiers = []
         for ref in _list(raw.get("externalRefs")):
@@ -151,9 +193,8 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
                 if loc:
                     identifiers.append(loc)
         hashes = [
-            Hash(algorithm=str(_dict(h).get("algorithm", "")),
-                 value=str(_dict(h).get("checksumValue", "")))
-            for h in _list(raw.get("checksums"))
+            h for h in (_hash(_dict(h).get("algorithm"), _dict(h).get("checksumValue"))
+                        for h in _list(raw.get("checksums"))) if h
         ]
         licenses = []
         for key in ("licenseConcluded", "licenseDeclared"):
@@ -162,7 +203,8 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
                 licenses.append(lic)
                 break
         comp = _build(raw.get("name"), raw.get("versionInfo"), _spdx_supplier(raw.get("supplier")),
-                      _dedupe(identifiers), hashes, licenses, detail)
+                      _dedupe(identifiers), hashes, licenses, detail,
+                      _str(raw.get("SPDXID")) or (identifiers[0] if identifiers else f"unnamed-{index}"))
         comps.append(comp)
         spdx_id = _str(raw.get("SPDXID"))
         if spdx_id:
