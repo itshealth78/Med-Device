@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from fda_sbom.jobs import archive as archive_module
 from fda_sbom.jobs.archive import extract_archive
 from fda_sbom.jobs.errors import UnsafeArchive
 
@@ -394,11 +395,11 @@ def test_destination_with_a_missing_parent_is_refused(tmp_path):
 
 # ------------------------------------------- hostile tar headers, default limits
 
-def _tar_header(name: bytes, typeflag: bytes, size: int) -> bytes:
+def _tar_header(name: bytes, typeflag: bytes, size: int, size_field: bytes | None = None) -> bytes:
     block = bytearray(512)
     block[0:len(name)] = name
     block[100:108] = b"0000644\0"
-    block[124:136] = b"%011o\0" % size
+    block[124:136] = size_field if size_field is not None else b"%011o\0" % size
     block[136:148] = b"00000000000\0"
     block[156:157] = typeflag
     block[257:263] = b"ustar\0"
@@ -490,3 +491,188 @@ def test_directory_as_archive_path_is_refused(tmp_path, area):
     with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
         extract_archive(tmp_path, area / "dest")
     assert not (area / "dest").exists()
+
+
+# ----------------------------- header tracking is tarfile's own (round 2), real byte-built archives
+
+def _pad(data: bytes) -> bytes:
+    return data + b"\0" * (-len(data) % 512)
+
+
+def _pax_payload(total: int) -> bytes:
+    """A valid PAX payload of exactly `total` bytes (16-byte records, last one stretched)."""
+    full, extra = divmod(total, 16)
+    records = [b"16 comment=xxxx\n"] * (full - 1)
+    last = 16 + extra
+    records.append(b"%d comment=%s\n" % (last, b"x" * (last - 12)))
+    payload = b"".join(records)
+    assert len(payload) == total
+    return payload
+
+
+def _tar_with_pax(path: Path, payload_size: int, trailer: bool = True) -> Path:
+    payload = _pax_payload(payload_size)
+    chunks = [_tar_header(b"pax", b"x", len(payload)), _pad(payload),
+              _tar_header(b"a.txt", b"0", 1), _pad(b"x")]
+    if trailer:
+        chunks.append(b"\0" * 1024)
+    return _write_tgz(path, chunks)
+
+
+def _assert_limit(archive: Path, dest: Path, **limits):
+    import time
+    import tracemalloc
+    tracemalloc.start()
+    started = time.perf_counter()
+    with pytest.raises(UnsafeArchive) as err:
+        extract_archive(archive, dest, **limits)
+    elapsed = time.perf_counter() - started
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert str(err.value) == "archive limit exceeded"
+    assert elapsed < 5
+    assert peak < 200 * 1024 * 1024
+    assert not dest.exists()
+
+
+def test_nul_inside_the_size_field_of_a_longname_header_cannot_hide_its_size(tmp_path, area):
+    size = 400 * 1024 * 1024
+    field = b"%010o" % size + b"\0X"  # tarfile reads 400 MiB; a naive parser reads 0
+    archive = _write_tgz(tmp_path / "a.tgz", [_tar_header(b"././@LongLink", b"L", size, field), *_zeros(size)])
+    _assert_limit(archive, area / "dest")
+
+
+@pytest.mark.parametrize("garbage", [0, 6 * 1024 * 1024])
+def test_pax_size_record_cannot_hide_a_following_oversized_header(tmp_path, area, garbage):
+    size = 510 * 1024 * 1024
+    payload = b"10 size=0\n"  # tarfile now skips 0 bytes after the next header, not its ustar size
+    archive = _write_tgz(tmp_path / "a.tgz", [
+        _tar_header(b"pax", b"x", len(payload)), _pad(payload),
+        _tar_header(b"a", b"0", 512),  # ustar says 512 data bytes follow; the pax size=0 says none
+        _tar_header(b"././@LongLink", b"L", size), *_zeros(size)])
+    if garbage:
+        with open(archive, "ab") as f:
+            f.write(os.urandom(garbage))  # trailing bytes after the gzip stream
+    _assert_limit(archive, area / "dest")
+
+
+def test_thousands_of_maximum_size_pax_headers_hit_the_total_header_cap(tmp_path, area):
+    payload = b"5 a=\n" * 12_288  # 60 KiB of 5-byte records: cheap to build, expensive to parse
+    head = _tar_header(b"pax", b"x", len(payload)) + payload
+    archive = _write_tgz(tmp_path / "a.tgz", (head + _tar_header(b"f%d" % i, b"0", 0) for i in range(8000)))
+    _assert_limit(archive, area / "dest")
+
+
+def test_scaled_down_pax_flood_with_a_lowered_total_cap(tmp_path, area):
+    payload = b"5 a=\n" * 1000
+    head = _tar_header(b"pax", b"x", len(payload)) + _pad(payload)
+    archive = _write_tgz(tmp_path / "a.tgz", (head + _tar_header(b"f%d" % i, b"0", 0) for i in range(100)))
+    _assert_limit(archive, area / "dest", max_header_bytes=20_000)
+
+
+def test_pax_header_of_exactly_64_kib_is_accepted(tmp_path, area):
+    assert extract_archive(_tar_with_pax(tmp_path / "a.tgz", 64 * 1024), area / "dest") == [Path("a.txt")]
+
+
+def test_pax_header_of_64_kib_plus_one_is_rejected(tmp_path, area):
+    archive = _tar_with_pax(tmp_path / "a.tgz", 64 * 1024 + 1)
+    with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_total_header_bytes_exactly_at_the_cap_pass_and_one_over_is_rejected(tmp_path, area):
+    archive = _tar_with_pax(tmp_path / "a.tgz", 20_000)
+    assert extract_archive(archive, area / "ok", max_header_bytes=20_000) == [Path("a.txt")]
+    with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+        extract_archive(archive, area / "over", max_header_bytes=19_999)
+    assert not (area / "over").exists()
+
+
+@pytest.mark.slow
+def test_posix_format_tar_with_20000_long_named_entries_is_accepted(tmp_path, area):
+    _posix_tar_roundtrip(tmp_path, area, 20_000)
+
+
+def test_posix_format_tar_with_2000_long_named_entries_is_accepted(tmp_path, area):
+    _posix_tar_roundtrip(tmp_path, area, 2_000)
+
+
+def _posix_tar_roundtrip(tmp_path, area, count):
+    path = tmp_path / "a.tgz"
+    with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        for i in range(count):
+            info = tarfile.TarInfo("d/" + "n" * 200 + f"{i:05d}.txt")
+            info.size = 1
+            info.pax_headers = {"atime": "1700000000.123456789", "ctime": "1700000000.987654321"}
+            tf.addfile(info, io.BytesIO(b"x"))
+    assert len(extract_archive(path, area / "dest")) == count
+
+
+def test_the_checked_tarinfo_class_is_actually_used(tmp_path, area, monkeypatch):
+    seen = []
+    real = archive_module._checked_tarinfo
+
+    def spy(budget):
+        cls = real(budget)
+        original = cls._proc_member
+
+        def proc_member(self, tf):
+            seen.append(self.type)
+            return original(self, tf)
+
+        cls._proc_member = proc_member
+        return cls
+
+    monkeypatch.setattr(archive_module, "_checked_tarinfo", spy)
+    extract(tmp_path, area, "tar", [("file", "a.txt", b"x")])
+    assert seen == [tarfile.REGTYPE]
+
+
+def test_long_names_survive_pax_and_gnu_extraction(tmp_path, area):
+    name = "d/" + "n" * 200 + ".txt"
+    for fmt, dest in ((tarfile.PAX_FORMAT, "pax"), (tarfile.GNU_FORMAT, "gnu")):
+        path = tmp_path / f"{dest}.tgz"
+        with tarfile.open(path, "w:gz", format=fmt) as tf:
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+        assert extract_archive(path, area / dest) == [Path(name)]
+
+
+def test_bad_checksum_in_the_middle_is_an_error_not_a_silent_end(tmp_path, area):
+    path = build(tmp_path / "a.tar", "tar", [("file", f"f{i}", b"x") for i in range(3)])
+    raw = bytearray(path.read_bytes())
+    start = next(i for i in range(512, len(raw), 512) if raw[i:i + 2] == b"f1")  # header of the 2nd member
+    raw[start + 148:start + 156] = b"0000001\0"  # wrong checksum
+    path.write_bytes(bytes(raw))
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_trailing_garbage_does_not_change_a_tar_gz_that_is_accepted(tmp_path, area):
+    archive = build(tmp_path / "a.tgz", "tgz", [("file", "a.txt", b"x")])
+    assert extract_archive(archive, area / "plain") == [Path("a.txt")]
+    with open(archive, "ab") as f:
+        f.write(os.urandom(1024))
+    assert extract_archive(archive, area / "padded") == [Path("a.txt")]
+
+
+def test_fifo_as_archive_path_is_refused_without_hanging(tmp_path, area):
+    import threading
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    outcome = []
+
+    def attempt():
+        try:
+            extract_archive(fifo, area / "dest")
+        except UnsafeArchive as e:
+            outcome.append(str(e))
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert outcome == ["archive unreadable or unsupported"]

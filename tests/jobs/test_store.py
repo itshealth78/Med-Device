@@ -531,7 +531,7 @@ def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
     clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
     young = store.create_job("alice", "young", "1")
     clock.t = T0 + timedelta(days=7)
-    assert store.purge_expired(7).deleted == [old]
+    assert store.purge_expired(7).deleted == (old,)
     assert not _job_dir(store, old).exists()
     assert store.get_job(young, "alice").id == young
 
@@ -539,7 +539,7 @@ def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
 def test_purge_expired_one_second_short_of_the_limit_is_kept(store, clock):
     job_id = store.create_job("alice", "d", "1")
     clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
-    assert store.purge_expired(7).deleted == []
+    assert store.purge_expired(7).deleted == ()
     assert store.get_job(job_id, "alice").id == job_id
 
 
@@ -551,7 +551,7 @@ def test_purge_expired_also_deletes_finalized_jobs(store, clock):
     conn.commit()
     conn.close()
     clock.t = T0 + timedelta(days=30)
-    assert store.purge_expired(30).deleted == [job_id]
+    assert store.purge_expired(30).deleted == (job_id,)
     assert not _job_dir(store, job_id).exists()
 
 
@@ -643,19 +643,20 @@ def test_purge_expired_continues_past_a_job_that_cannot_be_removed(store, clock,
 
     monkeypatch.setattr(store_module.shutil, "rmtree", selective)
     result = store.purge_expired(7)
-    assert result.deleted == [younger]
-    assert result.failed == [stuck]
+    assert result.deleted == (younger,)
+    assert result.failed == (stuck,)
     assert not _job_dir(store, younger).exists()
     assert store.get_job(stuck, "alice").id == stuck  # rows kept with the files
     monkeypatch.undo()
-    assert store.purge_expired(7) == PurgeResult(deleted=[stuck], failed=[])
+    assert store.purge_expired(7) == PurgeResult(deleted=(stuck,), failed=())
 
 
 def test_purge_expired_result_is_a_frozen_dataclass(store):
     result = store.purge_expired(1)
-    assert (result.deleted, result.failed) == ([], [])
+    assert (result.deleted, result.failed) == ((), ())
+    assert isinstance(result.deleted, tuple) and isinstance(result.failed, tuple)
     with pytest.raises(dataclasses.FrozenInstanceError):
-        result.deleted = ["x"]
+        result.deleted = ("x",)
 
 
 def test_long_path_keeps_its_real_basename(store, job):
@@ -692,3 +693,33 @@ def test_database_lock_timeout_becomes_a_constant_job_error(store, job):
         blocker.execute("ROLLBACK")
         blocker.close()
     assert str(err.value) == "job storage error"
+
+
+def test_checkpoint_never_stalls_behind_an_open_reader(store, job):
+    import time
+    reader = sqlite3.connect(store._root / "jobs.sqlite3", isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM jobs").fetchall()  # holds a snapshot: the checkpoint is busy
+    started = time.perf_counter()
+    store.delete_job(job, "alice")
+    elapsed = time.perf_counter() - started
+    reader.execute("ROLLBACK")
+    reader.close()
+    assert elapsed < 5  # not DB_TIMEOUT (30 s)
+    with pytest.raises(JobNotFound):
+        store.get_job(job, "alice")
+
+
+def test_permission_retry_does_not_chmod_through_a_symlink(store, job, tmp_path):
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    outside.chmod(0o500)
+    work = _job_dir(store, job) / "work"
+    (work / "link").symlink_to(outside)
+    _make_blocked(store, job, 0o500)  # forces the chmod-and-retry path
+    try:
+        store.delete_job(job, "alice")
+        assert not _job_dir(store, job).exists()
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+    finally:
+        outside.chmod(0o700)

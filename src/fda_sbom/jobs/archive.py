@@ -27,62 +27,71 @@ _ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06")
 
 
 # Tar header kinds whose payload tarfile reads fully into memory (PAX, GNU long name/link).
-_HEADER_KINDS = (b"x", b"g", b"X", b"L", b"K")
-_NO_PAYLOAD = (b"1", b"2", b"3", b"4", b"5", b"6")  # tarfile skips no data for links, dirs, devices
-MAX_EXT_HEADER = 64 * 1024
+_HEADER_KINDS = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+                 tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+MAX_EXT_HEADER = 64 * 1024  # one PAX / GNU long-name header
+MAX_HEADER_BYTES = 1024 * 1024  # all of them together, plus HEADER_ALLOWANCE per entry
+HEADER_ALLOWANCE = 1024  # a legitimate entry's own extended header (GNU tar --format=posix) fits
+ENTRY_OVERHEAD = 2048  # stream bytes per entry beyond its data: headers and padding
 
 
-def _tar_size(field: bytes) -> int:
-    if field[0] & 0x80:  # base-256 form
-        return int.from_bytes(field, "big") & ((1 << (8 * len(field) - 1)) - 1)
-    try:
-        return int(field.strip(b"\0 ") or b"0", 8)
-    except ValueError:
-        return 0  # tarfile raises on this header itself
+class _HeaderBudget:
+    """Running total of extended-header bytes in one extraction."""
+
+    def __init__(self, cap: int):
+        self.cap = cap
+        self.used = 0
+        self.entries = lambda: 0  # replaced by the sink's entry counter
+
+
+def _checked_tarinfo(budget: _HeaderBudget) -> type[tarfile.TarInfo]:
+    """A TarInfo class that judges every header by tarfile's own parse (self.type and
+    self.size), so there is no second parser that could disagree with tarfile's framing.
+    Oversized extended headers are refused before tarfile reads them into memory, and a
+    header tarfile cannot interpret is an error, never a silent end of archive."""
+
+    class CheckedTarInfo(tarfile.TarInfo):
+        @classmethod
+        def fromtarfile(cls, tf):
+            try:
+                return super().fromtarfile(tf)
+            except tarfile.EOFHeaderError:
+                raise  # tarfile's own end-of-archive marker
+            except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError, tarfile.EmptyHeaderError):
+                # tarfile would treat these after the first member as "end of archive"
+                raise UnsafeArchive(UNREADABLE) from None
+
+        def _proc_member(self, tf):
+            if self.type == tarfile.GNUTYPE_SPARSE:
+                raise UnsafeArchive(BAD_TYPE)
+            if self.type in _HEADER_KINDS:
+                budget.used += self.size
+                if self.size > MAX_EXT_HEADER or budget.used > budget.cap + HEADER_ALLOWANCE * budget.entries():
+                    raise UnsafeArchive(LIMIT)
+            return super()._proc_member(tf)
+
+    return CheckedTarInfo
 
 
 class _TarStream:
-    """Read wrapper for a (decompressed) tar stream. It enforces a hard byte limit and,
-    following the same header/payload boundaries tarfile does, refuses a PAX or GNU
-    long-name header bigger than MAX_EXT_HEADER before tarfile buffers it in memory."""
+    """Read wrapper for a (decompressed) tar stream with a hard byte limit. The limit
+    follows the compressed bytes consumed so far, so padding after the gzip stream
+    cannot raise it."""
 
-    def __init__(self, source, limit: int):
+    def __init__(self, source, raw, max_total: int, max_ratio: int, max_files: int):
         self._source = source
-        self._left = limit
-        self._skip = 0
-        self._head = bytearray()
+        self._raw = raw
+        self._seen = 0
+        self._max_total = max_total
+        self._max_ratio = max_ratio
+        self._slack = max_files * ENTRY_OVERHEAD + 20 * 1024
 
     def read(self, size: int = -1) -> bytes:
         data = self._source.read(size)
-        self._left -= len(data)
-        if self._left < 0:
+        self._seen += len(data)
+        if self._seen > min(self._max_total, self._max_ratio * self._raw.tell()) + self._slack:
             raise UnsafeArchive(LIMIT)
-        view, pos = memoryview(data), 0
-        while pos < len(view):
-            if self._skip:
-                step = min(self._skip, len(view) - pos)
-                self._skip -= step
-                pos += step
-                continue
-            take = min(512 - len(self._head), len(view) - pos)
-            self._head += view[pos:pos + take]
-            pos += take
-            if len(self._head) == 512:
-                self._skip = self._payload(bytes(self._head))
-                self._head.clear()
         return data
-
-    @staticmethod
-    def _payload(header: bytes) -> int:
-        kind = header[156:157]
-        if kind == b"S":  # sparse members are rejected anyway; their extra headers would desync us
-            raise UnsafeArchive(BAD_TYPE)
-        if kind in _NO_PAYLOAD:
-            return 0
-        size = _tar_size(header[124:136])
-        if kind in _HEADER_KINDS and size > MAX_EXT_HEADER:
-            raise UnsafeArchive(LIMIT)
-        return (size + 511) // 512 * 512
 
 
 def _normalize(raw: str, is_dir: bool) -> PurePosixPath | None:
@@ -113,14 +122,15 @@ def _normalize(raw: str, is_dir: bool) -> PurePosixPath | None:
 class _Sink:
     """Writes validated members into a fresh directory and enforces the limits."""
 
-    def __init__(self, root: Path, archive_size: int, max_files: int, max_total: int, max_ratio: int):
+    def __init__(self, root: Path, consumed, max_files: int, max_total: int, max_ratio: int):
         self.root = root
         self.files: list[Path] = []
         self._seen: set[PurePosixPath] = set()
         self._entries = 0
         self._max_files = max_files
         self._max_total = max_total
-        self._ratio_cap = max_ratio * archive_size
+        self._max_ratio = max_ratio
+        self._consumed = consumed  # compressed bytes read so far
         self._total = 0
 
     def accept(self, raw: str, is_dir: bool) -> PurePosixPath | None:
@@ -135,6 +145,10 @@ class _Sink:
             raise UnsafeArchive(BAD_NAME)
         self._seen.add(rel)
         return rel
+
+    @property
+    def entries(self) -> int:
+        return self._entries
 
     def declare(self, size: int) -> None:
         """Header-declared size of one member: reject before reading its data."""
@@ -172,7 +186,7 @@ class _Sink:
                 written += len(chunk)
                 self._total += len(chunk)
                 # the real byte count decides, whatever the header declared
-                if written > self._max_total or self._total > self._max_total or self._total > self._ratio_cap:
+                if written > self._max_total or self._total > self._max_total or self._total > self._max_ratio * self._consumed():
                     raise UnsafeArchive(LIMIT)
                 out.write(chunk)
         self.files.append(Path(*rel.parts))
@@ -211,14 +225,14 @@ def _extract_zip(raw, sink: _Sink, archive_size: int, max_files: int, max_total:
                 sink.write_file(rel, member)
 
 
-def _extract_tar(raw, gzipped: bool, sink: _Sink, archive_size: int, max_files: int, max_total: int,
-                 max_ratio: int) -> None:
+def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_total: int, max_ratio: int,
+                 max_header_bytes: int) -> None:
     source = gzip.GzipFile(fileobj=raw, mode="rb") if gzipped else raw
-    # file data (bounded by the size and ratio caps) plus headers and padding; anything
-    # beyond is not a plausible archive
-    stream = _TarStream(source, min(max_total, max_ratio * archive_size) + max_files * 1024 + 20 * 1024)
+    stream = _TarStream(source, raw, max_total, max_ratio, max_files)
+    budget = _HeaderBudget(max_header_bytes)
+    budget.entries = lambda: sink.entries
     try:
-        with tarfile.open(fileobj=stream, mode="r|") as tf:
+        with tarfile.open(fileobj=stream, mode="r|", tarinfo=_checked_tarinfo(budget)) as tf:
             declared = 0
             for member in tf:
                 tf.members.clear()  # stream mode would otherwise keep every TarInfo
@@ -265,29 +279,34 @@ def _create_dest(dest_dir: Path) -> Path:
 
 
 def extract_archive(archive_path: Path, dest_dir: Path, *, max_files: int = 20_000,
-                    max_total_bytes: int = 500 * 1024 * 1024, max_ratio: int = 100) -> list[Path]:
+                    max_total_bytes: int = 500 * 1024 * 1024, max_ratio: int = 100,
+                    max_header_bytes: int = MAX_HEADER_BYTES) -> list[Path]:
     """Extract a .zip, .tar or .tar.gz (decided by magic bytes) into the new directory
     dest_dir and return the regular files, relative to it. Member names are validated
     before their data is written; links, devices and other special members are rejected;
-    sizes are counted while streaming. Any violation removes dest_dir entirely and raises
+    sizes are counted while streaming. max_header_bytes caps the total of PAX/GNU long-name
+    header payloads (plus 1 KiB per entry). Any violation removes dest_dir entirely and raises
     UnsafeArchive. Nested archives are ordinary files."""
     archive_path, dest_dir = Path(archive_path), Path(dest_dir)
     try:
-        fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        # O_NONBLOCK: opening a FIFO must not hang before the type check below
+        fd = os.open(archive_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         raise UnsafeArchive(UNREADABLE) from None
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):  # a directory would make os.fdopen raise with the path
         os.close(fd)
         raise UnsafeArchive(UNREADABLE)
+    os.set_blocking(fd, True)
     with os.fdopen(fd, "rb") as raw:
         kind = _sniff(raw)
-        sink = _Sink(_create_dest(dest_dir), info.st_size, max_files, max_total_bytes, max_ratio)
+        consumed = (lambda: info.st_size) if kind == "zip" else raw.tell
+        sink = _Sink(_create_dest(dest_dir), consumed, max_files, max_total_bytes, max_ratio)
         try:
             if kind == "zip":
                 _extract_zip(raw, sink, info.st_size, max_files, max_total_bytes, max_ratio)
             else:
-                _extract_tar(raw, kind == "tgz", sink, info.st_size, max_files, max_total_bytes, max_ratio)
+                _extract_tar(raw, kind == "tgz", sink, max_files, max_total_bytes, max_ratio, max_header_bytes)
         except BaseException as e:
             shutil.rmtree(sink.root, ignore_errors=True)
             if isinstance(e, UnsafeArchive) or not isinstance(e, Exception):

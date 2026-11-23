@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "fda-sbom"
 version = "0.1.0"
 description = "Drafts FDA-ready SBOM packages for medical device makers"
-requires-python = ">=3.12"
+requires-python = ">=3.12.6"
 dependencies = [
     "fastapi",
     "uvicorn",

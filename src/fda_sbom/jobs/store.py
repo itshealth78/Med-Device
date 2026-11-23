@@ -32,6 +32,7 @@ LOCKED = "job is finalized"
 SCHEMA_VERSION = 1
 MAX_AGE_DAYS = 36_500
 DB_TIMEOUT = 30
+CHECKPOINT_TIMEOUT = 1
 _ID = re.compile(r"[0-9a-f]{32}")
 _STORED_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 MAX_OWNER = 128
@@ -108,8 +109,8 @@ class UploadRecord:
 
 @dataclass(frozen=True)
 class PurgeResult:
-    deleted: list[str]
-    failed: list[str]
+    deleted: tuple[str, ...]
+    failed: tuple[str, ...]
 
 
 def _time(value: str | None) -> datetime | None:
@@ -147,19 +148,28 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
-def _unlock_dirs(root: Path) -> None:
-    """Give every real directory under root owner rwx so it can be listed and emptied.
-    Symlinks are never entered or changed."""
-    stack = [root]
-    while stack:
-        path = stack.pop()
-        try:
-            if os.lstat(path).st_mode & 0o700 != 0o700:
-                os.chmod(path, 0o700)
-            with os.scandir(path) as entries:
-                stack.extend(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
-        except OSError:
-            continue  # the retry below reports it if it still blocks removal
+def _unlock_dirs(name: str | Path, dir_fd: int | None = None) -> None:
+    """Give every real directory under `name` owner rwx so it can be listed and emptied.
+    Directories are opened O_PATH|O_NOFOLLOW (works even at mode 000) and changed through
+    that descriptor, so a path swapped for a symlink is refused, never chmod'ed."""
+    try:
+        pfd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return  # a symlink, a file, or gone
+    try:
+        os.chmod(f"/proc/self/fd/{pfd}", 0o700)
+        lfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=pfd)
+    except OSError:
+        return  # the retry reports it if it still blocks removal
+    finally:
+        os.close(pfd)
+    try:
+        with os.scandir(lfd) as entries:
+            children = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+        for child in children:
+            _unlock_dirs(child, lfd)
+    finally:
+        os.close(lfd)
 
 
 def _remove_tree(path: Path) -> None:
@@ -175,7 +185,7 @@ def _remove_tree(path: Path) -> None:
             except PermissionError:
                 _unlock_dirs(path)
                 shutil.rmtree(path)
-    except OSError:
+    except (OSError, RecursionError):
         raise JobError(STORAGE) from None
 
 
@@ -478,9 +488,17 @@ class JobStore:
 
     def _checkpoint(self) -> None:
         """Fold the write-ahead log into the database and truncate it, so deleted names do
-        not linger in jobs.sqlite3-wal."""
-        with self._conn() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        not linger in jobs.sqlite3-wal. Best effort on a dedicated connection with a short
+        timeout: if readers keep the log busy it is skipped (the next delete or purge
+        retries) and never stalls other writers for the full DB_TIMEOUT."""
+        try:
+            conn = sqlite3.connect(self._db, timeout=CHECKPOINT_TIMEOUT, isolation_level=None)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.OperationalError:
+            pass
 
     @_guarded
     def purge_expired(self, max_age_days: int) -> PurgeResult:
@@ -505,4 +523,4 @@ class JobStore:
             except (JobError, sqlite3.OperationalError):
                 failed.append(row["id"])
         self._checkpoint()
-        return PurgeResult(deleted, failed)
+        return PurgeResult(tuple(deleted), tuple(failed))
