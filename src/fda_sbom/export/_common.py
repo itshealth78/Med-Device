@@ -11,6 +11,7 @@ from pathlib import Path
 from cyclonedx.schema import _res
 from license_expression import get_spdx_licensing
 
+from fda_sbom.inputs.sanitize import scrub
 from fda_sbom.model import Component, Hash, SbomDocument
 
 TOOL_NAME = "fda-sbom-draft"
@@ -142,6 +143,38 @@ def classify_license(text: str) -> tuple[str, str] | None:
     if len(symbols) == 1 and canonical == symbols[0].key:
         return "id", canonical
     return "expression", canonical
+
+
+def clean_build_version(doc: SbomDocument) -> tuple[str, bool]:
+    """Scrubbed build version (control characters and URL credentials removed) and
+    whether it was altered; the generous limit keeps long values whole."""
+    text, altered = scrub(doc.build_version, 4096)
+    return one_line(text), altered
+
+
+def entry_points(targets: list[list[int]]) -> list[int]:
+    """Indices the device root points at: every component no other component depends
+    on, then (in document order) the first component of each part of the graph that
+    cannot be reached from those, such as a cycle nothing points into."""
+    depended = {t for i, ts in enumerate(targets) for t in ts if t != i}
+    entries = [i for i in range(len(targets)) if i not in depended]
+    reached: set[int] = set()
+
+    def walk(start: int) -> None:
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            if node not in reached:
+                reached.add(node)
+                stack.extend(targets[node])
+
+    for i in entries:
+        walk(i)
+    for i in range(len(targets)):
+        if i not in reached:
+            entries.append(i)
+            walk(i)
+    return entries
 
 
 def doc_gap_value(kind: str, field: str, component_id: str | None = None) -> str:

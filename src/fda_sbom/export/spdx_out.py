@@ -9,7 +9,9 @@ from spdx_tools.spdx.validation.external_package_ref_validator import (
 from fda_sbom.export._common import (
     TOOL_NAME,
     classify_license,
+    clean_build_version,
     content_uuid,
+    entry_points,
     map_hash,
     one_line,
     short_digest,
@@ -113,7 +115,7 @@ def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
 def _root(doc: SbomDocument) -> dict:
     device = one_line(scrub(doc.device_name)[0]) or "device"
     pkg: dict = {"SPDXID": ROOT_ID, "name": device}
-    version = one_line(scrub(doc.build_version)[0])
+    version = clean_build_version(doc)[0]
     if version:
         pkg["versionInfo"] = version
     pkg.update(downloadLocation="NOASSERTION", filesAnalyzed=False,
@@ -141,17 +143,17 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
     relationships = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
                       "relatedSpdxElement": ROOT_ID}]
     edges: list[dict] = []
-    depended_on: set[str] = set()
+    index_of = {spdx_id: i for i, spdx_id in enumerate(ids)}
+    resolved: list[list[int]] = [[] for _ in ids]
     for c, spdx_id in zip(doc.components, ids):
         for dep in dict.fromkeys(c.depends_on):
             if dep in id_to_spdx:
                 target = id_to_spdx[dep]
                 edges.append({"spdxElementId": spdx_id, "relationshipType": "DEPENDS_ON",
                               "relatedSpdxElement": target})
-                if target != spdx_id:
-                    depended_on.add(target)
+                resolved[index_of[spdx_id]].append(index_of[target])
     relationships.extend({"spdxElementId": ROOT_ID, "relationshipType": "CONTAINS",
-                          "relatedSpdxElement": i} for i in ids if i not in depended_on)
+                          "relatedSpdxElement": ids[i]} for i in entry_points(resolved))
     relationships.extend(edges)
     creators = [f"Tool: {TOOL_NAME}"]
     author = one_line(scrub(doc.author)[0])

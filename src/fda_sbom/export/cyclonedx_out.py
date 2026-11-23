@@ -4,8 +4,10 @@ from fda_sbom.export._common import (
     TOOL_NAME,
     cdx_license_ids,
     classify_license,
+    clean_build_version,
     content_uuid,
     doc_gap_value,
+    entry_points,
     map_hash,
     slug,
     split_identifiers,
@@ -91,13 +93,14 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
     done = summarize(doc, gaps)
     device, device_altered = scrub(doc.device_name)
     author, author_altered = scrub(doc.author)
+    build, build_altered = clean_build_version(doc)
     not_covered = [ref for c, ref in zip(doc.components, refs)
                    if c.lookup_status.get("vuln") != "ok"]
     properties = [
         _prop("fda:generation_context", ",".join(sources)),
         _prop("fda:author_signature", "not signed"),
         _prop("fda:device", device),
-        _prop("fda:build_version", doc.build_version),
+        _prop("fda:build_version", build),
         _prop("fda:completeness.total", done.total),
         _prop("fda:completeness.verified", done.verified),
         _prop("fda:completeness.ai_unconfirmed", done.ai_unconfirmed),
@@ -113,6 +116,8 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
     properties.append(_prop("fda:draft", DRAFT_NOTICE))
     if device_altered:
         properties.append(_prop("fda:unknown.device_name_redacted", REDACTED_NOTE))
+    if build_altered:
+        properties.append(_prop("fda:unknown.build_version_redacted", REDACTED_NOTE))
     if author_altered:
         properties.append(_prop("fda:unknown.author_redacted", REDACTED_NOTE))
     if not author:
@@ -134,7 +139,7 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
     if phases:
         meta["lifecycles"] = [{"phase": p} for p in _PHASE_ORDER if p in phases]
     meta["component"] = {"type": "device", "bom-ref": ROOT_REF, "name": device or "device",
-                         "version": doc.build_version}
+                         "version": build[:MAX_VERSION]}
     meta["properties"] = _unique(properties)
     return meta
 
@@ -230,15 +235,16 @@ def to_cyclonedx(doc: SbomDocument, gaps: list[Gap], tool_version: str) -> dict:
     components = [_component(c, ref, id_to_ref, by_component.get(c.id, []))
                   for c, ref in zip(doc.components, refs)]
     dependencies = []
-    depended_on: set[str] = set()
+    index_of = {ref: i for i, ref in enumerate(refs)}
+    resolved: list[list[int]] = []
     unknown_graph: list[str] = []
     for c, ref in zip(doc.components, refs):
         targets = [id_to_ref[d] for d in dict.fromkeys(c.depends_on) if d in id_to_ref]
         dependencies.append({"ref": ref, "dependsOn": targets})
-        depended_on.update(t for t in targets if t != ref)
+        resolved.append([index_of[t] for t in targets])
         if not targets:
             unknown_graph.append(ref)  # an empty dependsOn is not a claim of "none"
-    top_level = [ref for ref in refs if ref not in depended_on]
+    top_level = [refs[i] for i in entry_points(resolved)]
     dependencies.insert(0, {"ref": ROOT_REF, "dependsOn": top_level})
 
     bom: dict = {

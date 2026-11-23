@@ -643,3 +643,70 @@ def test_identical_vulnerabilities_on_one_component_are_listed_once():
     bom, _ = export(make_doc([comp("a", vulnerabilities=[v, v.model_copy()])]))
     assert len(bom["vulnerabilities"]) == 1
     assert validate_cdx(bom) is None
+
+
+def reachable_from_root_cdx(bom: dict) -> set[str]:
+    deps = {d["ref"]: d["dependsOn"] for d in bom["dependencies"]}
+    seen, stack = set(), ["device-root"]
+    while stack:
+        ref = stack.pop()
+        if ref not in seen:
+            seen.add(ref)
+            stack.extend(deps[ref])
+    return seen - {"device-root"}
+
+
+def reachable_from_root_spdx(d: dict) -> set[str]:
+    edges: dict[str, list[str]] = {}
+    for r in d["relationships"]:
+        if r["relationshipType"] in ("CONTAINS", "DEPENDS_ON"):
+            edges.setdefault(r["spdxElementId"], []).append(r["relatedSpdxElement"])
+    seen, stack = set(), ["SPDXRef-DeviceRoot"]
+    while stack:
+        i = stack.pop()
+        if i not in seen:
+            seen.add(i)
+            stack.extend(edges.get(i, []))
+    return seen - {"SPDXRef-DeviceRoot"}
+
+
+@pytest.mark.parametrize("graph,root_list", [
+    ({"a": ["b"], "b": ["a"]}, ["a"]),
+    ({"a": ["b"], "b": ["c"], "c": ["a"], "d": []}, ["d", "a"]),
+    ({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"]}, ["a", "c"]),
+    ({"a": ["a"]}, ["a"]),
+])
+def test_root_reaches_every_component_even_through_cycles(graph, root_list):
+    doc = make_doc([comp(k, depends_on=v) for k, v in graph.items()])
+    bom, _ = export(doc)
+    assert bom["dependencies"][0] == {"ref": "device-root", "dependsOn": root_list}
+    assert reachable_from_root_cdx(bom) == set(graph)
+    assert validate_cdx(bom) is None
+    d = to_spdx(doc)
+    assert len(reachable_from_root_spdx(d)) == len(graph)
+    contains = [r["relatedSpdxElement"] for r in d["relationships"]
+                if r["relationshipType"] == "CONTAINS"]
+    by_name = {p["name"]: p["SPDXID"] for p in d["packages"][1:]}
+    assert contains == [by_name[n] for n in root_list]
+    assert spdx_messages(d) == []
+
+
+def test_very_long_build_version_validates_and_stays_whole_in_property():
+    doc = make_doc([comp("a")], build_version="7" * 3000)
+    bom, _ = export(doc)
+    assert bom["metadata"]["component"]["version"] == "7" * 1024
+    assert prop(bom["metadata"], "fda:build_version") == ["7" * 3000]
+    assert validate_cdx(bom) is None
+    assert spdx_messages(to_spdx(doc)) == []
+
+
+def test_credentials_in_build_version_are_scrubbed_in_both_formats():
+    doc = make_doc([comp("a")], build_version="2.1 https://u:BUILDPW@x.example/y")
+    bom, _ = export(doc)
+    spdx = to_spdx(doc)
+    assert "BUILDPW" not in dumps(bom) and "BUILDPW" not in json.dumps(spdx)
+    assert prop(bom["metadata"], "fda:unknown.build_version_redacted") == [
+        "contained credential-shaped text or exceeded the length limit; value altered"]
+    assert bom["metadata"]["component"]["version"] == prop(bom["metadata"], "fda:build_version")[0]
+    assert spdx["packages"][0]["versionInfo"] == bom["metadata"]["component"]["version"]
+    assert validate_cdx(bom) is None and spdx_messages(spdx) == []
