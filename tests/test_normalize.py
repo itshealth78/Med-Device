@@ -1,0 +1,78 @@
+from fda_sbom.model import Component, Confidence, Provenance
+from fda_sbom.normalize import identity_key, merge
+
+
+def prov(source: str, detail: str) -> Provenance:
+    return Provenance(source=source, detail=detail, confidence=Confidence.parsed)
+
+
+def comp(name: str, version: str = "unknown", detail: str = "a.json", **kw) -> Component:
+    return Component(name=name, version=version, provenance=[prov("manifest", detail)], **kw)
+
+
+def test_name_variants_dedupe():
+    merged, conflicts = merge([
+        comp("OpenSSL"),
+        comp("openssl"),
+        comp("pkg:generic/openssl@1.1.1k"),
+    ])
+    assert len(merged) == 1
+    assert merged[0].id == identity_key("OpenSSL", None, [])
+    assert conflicts == []
+
+
+def test_purl_in_identifiers_dedupes_with_plain_name():
+    merged, _ = merge([
+        comp("OpenSSL"),
+        comp("OpenSSL library", identifiers=["pkg:generic/openssl@1.1.1k"]),
+    ])
+    assert len(merged) == 1
+
+
+def test_identity_key_prefers_cpe_name():
+    key = identity_key("Some Name", None, ["cpe:2.3:a:openssl:openssl:1.1.1k:*:*:*:*:*:*:*"])
+    assert key == "openssl"
+
+
+def test_version_conflict_reported():
+    merged, conflicts = merge([
+        comp("openssl", "1.1.1k", detail="a.json"),
+        comp("OpenSSL", "1.1.1l", detail="b.json"),
+    ])
+    assert len(merged) == 1
+    assert merged[0].version == "unknown"
+    assert len(conflicts) == 1
+    assert conflicts[0].component_id == merged[0].id
+    assert conflicts[0].versions == {"1.1.1k": "a.json", "1.1.1l": "b.json"}
+    assert "version" in merged[0].unknown_fields
+
+
+def test_known_fills_unknown():
+    merged, conflicts = merge([
+        comp("openssl", "unknown", detail="a.json"),
+        comp("openssl", "1.1.1k", detail="b.json", producer="OpenSSL Project"),
+    ])
+    assert merged[0].version == "1.1.1k"
+    assert merged[0].producer == "OpenSSL Project"
+    assert conflicts == []
+
+
+def test_same_version_is_not_conflict():
+    merged, conflicts = merge([comp("zlib", "1.2.13"), comp("zlib", "1.2.13", detail="b")])
+    assert merged[0].version == "1.2.13"
+    assert conflicts == []
+
+
+def test_provenance_merged():
+    merged, _ = merge([comp("openssl", detail="a.json"), comp("openssl", detail="b.json")])
+    assert [p.detail for p in merged[0].provenance] == ["a.json", "b.json"]
+
+
+def test_failed_lookup_not_replaced():
+    a = comp("openssl")
+    a.lookup_status = {"vuln": "failed", "support": "not_run"}
+    b = comp("openssl", detail="b")
+    b.lookup_status = {"vuln": "ok", "support": "ok"}
+    merged, _ = merge([a, b])
+    assert merged[0].lookup_status["vuln"] == "failed"
+    assert merged[0].lookup_status["support"] == "ok"
