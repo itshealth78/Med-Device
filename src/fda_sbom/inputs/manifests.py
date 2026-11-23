@@ -30,7 +30,7 @@ def parse_manifest(path: Path) -> list[Component]:
     if parser is None:
         raise UnsupportedFormat(f"{path.name}: not a supported manifest or lockfile name")
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
         raise UnsupportedFormat(f"{path.name}: not readable text ({type(e).__name__})") from e
     if not text.strip():
@@ -66,11 +66,11 @@ def _str(value: object) -> str | None:
 
 
 def _build(ecosystem: str, name: object, version: str | None, version_note: str,
-           detail: str, index: int, malformed: bool = False) -> Component:
+           detail: str, index: int, name_note: str = MALFORMED) -> Component:
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
     if name_s is None:
-        unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=MALFORMED)
+        unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=name_note)
     if version is None:
         unknown["version"] = UnknownInfo(reason=Reason.unknown, justification=version_note)
     unknown["producer"] = UnknownInfo(
@@ -92,8 +92,9 @@ def _flagged(ecosystem: str, detail: str, index: int, version: str | None = None
 
 # requirements.txt
 
+_INCLUDE = re.compile(r"^(?:--(?:requirement|constraint)[=\s]|-[rc])\s*(.*)$")
 _OPTION = re.compile(
-    r"^(-r|-c|-i|-f|--(requirement|constraint|index-url|extra-index-url|find-links|"
+    r"^(-i|-f|--(index-url|extra-index-url|find-links|"
     r"trusted-host|no-index|no-binary|only-binary|prefer-binary|pre|require-hashes|"
     r"use-feature))\b")
 _REQUIREMENT = re.compile(
@@ -105,10 +106,31 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
     if "\x00" in text:
         raise UnsupportedFormat(f"{detail}: binary content, not a requirements file")
     out: list[_Parsed] = []
-    for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+    logical: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        if not buf and raw.lstrip().startswith("#"):
+            continue  # a comment-only line never continues onto the next line
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+            continue
+        logical.append(buf + raw)
+        buf = ""
+    if buf:
+        logical.append(buf)
+    for line in logical:
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
-        if not line or _OPTION.match(line):
-            continue  # blanks, comments and pip options such as -r are not components
+        if not line:
+            continue
+        include = _INCLUDE.match(line)
+        if include:
+            # the included file's components are unknown unless it is uploaded too
+            target = include.group(1) or "(unnamed)"
+            out.append((_build("pypi", None, None, "version not stated in the source", detail,
+                               len(out), f"included file {target} not part of this upload"), []))
+            continue
+        if _OPTION.match(line):
+            continue  # pure configuration options are not components
         line = re.split(r"\s+--|;", line, maxsplit=1)[0].strip()  # --hash options, markers
         match = _REQUIREMENT.match(line)
         rest = match.group(2) if match else ""

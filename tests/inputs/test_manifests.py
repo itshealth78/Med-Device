@@ -45,7 +45,7 @@ def _assert_flagged_placeholder(comps, name):
 
 def test_requirements_pinned_and_unpinned():
     c = _by_name(parse_manifest(FIXTURES / "requirements.txt"))
-    assert set(c) == {"requests", "flask", "Django"}
+    assert set(c) == {"requests", "flask", "Django", "unnamed-requirements-0"}
     assert c["requests"].version == "2.31.0"
     assert "version" not in c["requests"].unknown_fields
     assert c["flask"].version == "unknown"
@@ -80,10 +80,44 @@ def test_requirements_wildcard_pin_is_a_range(tmp_path):
     assert "==1.*" in c.unknown_fields["version"].justification
 
 
-def test_requirements_comments_blanks_and_includes_ignored(tmp_path):
-    comps = _req(tmp_path, "# top\n\n-r base.txt\n--index-url https://x.example\n"
+def test_requirements_comments_blanks_and_config_options_ignored(tmp_path):
+    comps = _req(tmp_path, "# top\n\n--index-url https://x.example\n-i https://y.example\n"
                            "a==1.0  # trailing\n")
     assert [c.name for c in comps] == ["a"]
+
+
+@pytest.mark.parametrize("line", ["-r base.txt", "-c base.txt", "-rbase.txt",
+                                  "--requirement base.txt", "--constraint=base.txt"])
+def test_requirements_include_becomes_flagged_placeholder(tmp_path, line):
+    (c,) = _req(tmp_path, line + "\n")
+    assert c.name == "unnamed-requirements-0"
+    info = c.unknown_fields["name"]
+    assert info.reason == Reason.unknown
+    assert info.justification == "included file base.txt not part of this upload"
+
+
+def test_requirements_comment_ending_in_backslash_does_not_swallow_next_line(tmp_path):
+    comps = _req(tmp_path, "# note \\\nrequests==2.0\n")
+    assert [(c.name, c.version) for c in comps] == [("requests", "2.0")]
+
+
+def test_requirements_utf8_bom_does_not_lose_first_name(tmp_path):
+    path = tmp_path / "requirements.txt"
+    path.write_bytes(b"\xef\xbb\xbfrequests==2.0\n")
+    assert [c.name for c in parse_manifest(path)] == ["requests"]
+
+
+def test_package_lock_utf8_bom_is_accepted(tmp_path):
+    path = tmp_path / "package-lock.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+        {"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1"}}}).encode())
+    assert [c.name for c in parse_manifest(path)] == ["a"]
+
+
+def test_cargo_lock_utf8_bom_is_accepted(tmp_path):
+    path = tmp_path / "Cargo.lock"
+    path.write_bytes(b"\xef\xbb\xbf" + b'[[package]]\nname = "a"\nversion = "1"\n')
+    assert [c.name for c in parse_manifest(path)] == ["a"]
 
 
 def test_requirements_extras_markers_and_hashes_stripped(tmp_path):
