@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>SBOM draft report</title>
+<style>
+body{font:14px/1.45 system-ui,sans-serif;margin:1.5rem auto;max-width:72rem;padding:0 1rem;color:#111;background:#fff}
+.draft{border:2px solid #444;padding:.6rem .8rem;font-weight:700;background:#f3f3f3}
+.warn{border:3px solid #b00020;background:#fff0f0;padding:.8rem 1rem;margin:1rem 0}
+.warn strong{color:#b00020}
+table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}
+th,td{border:1px solid #999;padding:.25rem .45rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+th{background:#eee}
+.fill{min-width:10rem}
+.bad{font-weight:700;color:#b00020}
+@media print{body{max-width:none;margin:0;font-size:11px}.warn,.draft{break-inside:avoid}tr{break-inside:avoid}h2{break-after:avoid}}
+</style>
+</head>
+<body>
+<header>
+<p class="draft">{{ draft }}</p>
+<h1>SBOM draft report</h1>
+<p>Device: <strong>{{ device }}</strong><br>Build version: <strong>{{ build }}</strong><br>Generated: {{ created }}</p>
+</header>
+<main>
+<section id="summary">
+<h2>1. Summary</h2>
+<p>{{ done.verified }} verified of {{ done.total }} components; {{ done.ai_unconfirmed }} AI-extracted, unconfirmed; {{ done.with_gaps }} with gaps; {{ done.gap_count }} open gaps{% if done.duplicate_ids %}; {{ done.duplicate_ids }} components share a duplicate id{% endif %}.</p>
+<p><strong>How to read this report.</strong> This report is a drafting aid. It lists what the software found, what it could not find, and where a person must supply or confirm information. The manufacturer owns risk acceptance and the submission, and must review every entry before using it.</p>
+{% if not_covered %}
+<div class="warn" role="alert">
+<p><strong>{{ not_covered|length }} components {{ vuln_warning }}</strong></p>
+<ul>
+{% for r in not_covered %}
+<li><a href="#c{{ r.i }}">{{ r.name }}</a> {{ r.version }}: <span class="bad">{{ r.vuln_status }}</span></li>
+{% endfor %}
+</ul>
+</div>
+{% endif %}
+</section>
+<section id="gaps">
+<h2>2. Gaps</h2>
+{% if not groups %}
+<p>No open gaps.</p>
+{% endif %}
+{% for g in groups %}
+<h3>{{ g.kind }} ({{ g.entries|length }})</h3>
+<p>{{ g.meaning }} What to do: {{ g.action }}</p>
+<table>
+<thead><tr><th scope="col">Component</th><th scope="col">Field</th><th scope="col">Reason</th><th scope="col">Detail</th><th scope="col" class="fill">Justification / action</th></tr></thead>
+<tbody>
+{% for x in g.entries %}
+<tr data-gap-key="{{ x.key }}"><td>{% if x.anchor %}<a href="#{{ x.anchor }}">{{ x.name }}</a> {{ x.version }}{% else %}(not tied to a component){% endif %}</td><td>{{ x.field }}</td><td>{{ x.reason }}</td><td>{{ x.message }}</td><td>{{ x.justification }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endfor %}
+</section>
+<section id="components">
+<h2>3. Components</h2>
+{% if not rows %}
+<p>No components.</p>
+{% else %}
+<table>
+<thead><tr><th scope="col">Name</th><th scope="col">Version</th><th scope="col">Producer</th><th scope="col">Origin</th><th scope="col">Identifiers</th><th scope="col">Provenance sources</th><th scope="col">Confidence</th><th scope="col">Gaps</th></tr></thead>
+<tbody>
+{% for r in rows %}
+<tr id="c{{ r.i }}"><th scope="row">{{ r.name }}</th><td>{{ r.version }}</td><td>{{ r.producer }}</td><td>{{ r.origin }}</td><td>{{ r.identifiers|join(", ") }}</td><td>{{ r.sources|join(", ") }}</td><td>{{ r.confidence|join(", ") }}</td><td>{{ r.gap_count }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+<section id="vulnerabilities">
+<h2>4. Vulnerabilities</h2>
+{% if not_covered %}
+<div class="warn">
+<p><strong>{{ not_covered|length }} components {{ vuln_warning }}</strong> They are marked "lookup failed" or "not run" below.</p>
+</div>
+{% endif %}
+{% if not rows %}
+<p>No components.</p>
+{% else %}
+<table>
+<thead><tr><th scope="col">Component</th><th scope="col">Vulnerability</th><th scope="col">Source</th><th scope="col">Exploited</th><th scope="col">Looked up</th><th scope="col" class="fill">Rationale (customer to complete)</th></tr></thead>
+<tbody>
+{% for r in rows %}
+{% if r.vuln_status != "ok" %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5" class="bad">{{ r.vuln_status }}: NOT assessed for known vulnerabilities. This is not a clean result.</td></tr>
+{% elif not r.vulns %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5">No known vulnerabilities found in the sources listed ({{ vuln_sources }}), looked up {{ lookup_date }}.</td></tr>
+{% else %}
+{% for v in r.vulns %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ v.id }}</td><td>{{ v.source }}</td><td>{% if v.kev %}Known exploited (CISA KEV){% else %}not listed{% endif %}</td><td>{{ v.date }}</td><td>{{ v.rationale }}</td></tr>
+{% endfor %}
+{% endif %}
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+<section id="support">
+<h2>5. Support and end of support</h2>
+{% if not rows %}
+<p>No components.</p>
+{% else %}
+<table>
+<thead><tr><th scope="col">Component</th><th scope="col">Support level</th><th scope="col">End of support</th><th scope="col">Status</th><th scope="col">Mitigation</th></tr></thead>
+<tbody>
+{% for r in rows %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ r.support_level }}</td><td>{{ r.eos or "unknown" }}</td><td>{{ r.support_status }}</td><td>{{ r.mitigation }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+<section id="postmarket">
+<h2>6. Post-market monitoring</h2>
+{% if sources %}
+<p>Data sources used: {{ sources|join(", ") }}.{% if earliest %} Vulnerability lookups ran between {{ earliest }} and {{ latest }}.{% else %} Lookup dates were not recorded; this report was generated {{ created }}.{% endif %}</p>
+{% else %}
+<p>No lookup completed, so no data source was used.</p>
+{% endif %}
+<p>Continuous monitoring after submission is not performed by this draft. The manufacturer must monitor new vulnerabilities and support changes itself.</p>
+</section>
+</main>
+<footer>
+<p class="draft">{{ draft }}</p>
+</footer>
+</body>
+</html>
