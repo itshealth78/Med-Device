@@ -1,0 +1,571 @@
+import os
+import re
+import sqlite3
+import stat
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from fda_sbom.jobs import InputKind, JobLocked, JobNotFound, JobStore, UploadRejected
+from fda_sbom.jobs import store as store_module
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class Clock:
+    def __init__(self):
+        self.t = T0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def store(tmp_path, clock):
+    return JobStore(tmp_path / "data", now=clock)
+
+
+@pytest.fixture
+def job(store):
+    return store.create_job("alice", "Pump X", "1.0")
+
+
+def _db_text(data_dir: Path) -> bytes:
+    """Every byte SQLite may have written (main file, WAL, shared memory)."""
+    return b"".join(p.read_bytes() for p in data_dir.glob("jobs.sqlite3*"))
+
+
+def _job_dir(store, job_id) -> Path:
+    return store._root / job_id
+
+
+# ------------------------------------------------------------------ jobs
+
+def test_create_get_roundtrip(store, clock):
+    job_id = store.create_job("alice", "Pump X", "1.0")
+    rec = store.get_job(job_id, "alice")
+    assert re.fullmatch(r"[0-9a-f]{32}", job_id)
+    assert (rec.id, rec.owner_id, rec.device_name, rec.build_version) == (job_id, "alice", "Pump X", "1.0")
+    assert rec.created == T0
+    assert (rec.status, rec.keep_source, rec.finalized_by, rec.finalized_at) == ("open", False, None, None)
+    assert (_job_dir(store, job_id) / "uploads").is_dir()
+    assert (_job_dir(store, job_id) / "work").is_dir()
+
+
+def test_schema_is_versioned_wal_with_foreign_keys(store):
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+
+
+def test_foreign_owner_and_unknown_id_raise_the_same_error(store, job):
+    with pytest.raises(JobNotFound) as foreign:
+        store.get_job(job, "mallory")
+    with pytest.raises(JobNotFound) as unknown:
+        store.get_job("0" * 32, "alice")
+    assert type(foreign.value) is type(unknown.value)
+    assert str(foreign.value) == str(unknown.value) == "job not found"
+
+
+@pytest.mark.parametrize("bad_id", ["../x", "a" * 31, "A" * 32, "", "a" * 31 + "\x00", "a" * 32 + "\n"])
+@pytest.mark.parametrize("method", ["get_job", "list_uploads", "set_keep_source", "purge_source_archives",
+                                    "delete_job", "add_upload", "upload_path"])
+def test_malformed_job_id_is_rejected_before_any_db_or_filesystem_access(store, monkeypatch, method, bad_id):
+    def boom(*a, **k):
+        raise AssertionError("database touched")
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", boom)
+    before = sorted(p.name for p in store._root.iterdir())
+    args = {"get_job": ("alice",), "list_uploads": ("alice",), "set_keep_source": ("alice", True),
+            "purge_source_archives": ("alice",), "delete_job": ("alice",),
+            "add_upload": ("alice", "a.txt", b"x", InputKind.manifest), "upload_path": ("alice", 1)}[method]
+    with pytest.raises(JobNotFound):
+        getattr(store, method)(bad_id, *args)
+    assert sorted(p.name for p in store._root.iterdir()) == before
+
+
+@pytest.mark.parametrize("owner", ["", "   ", "o" * 129])
+def test_create_job_rejects_invalid_owner(store, owner):
+    with pytest.raises(ValueError, match="invalid owner id"):
+        store.create_job(owner, "d", "1")
+    assert [p.name for p in store._root.iterdir() if p.is_dir()] == []
+
+
+def test_device_name_credentials_are_scrubbed_before_storage(store):
+    job_id = store.create_job("alice", "Pump https://user:pw@h/x", "1.0 ghp:tok@host.example/p")
+    rec = store.get_job(job_id, "alice")
+    assert rec.device_name == "Pump https://h/.../x"
+    assert "pw@" not in _db_text(store._root).decode("latin-1")
+    assert "tok@" not in _db_text(store._root).decode("latin-1")
+
+
+def test_device_name_is_capped_at_200_chars(store):
+    job_id = store.create_job("alice", " ".join(["word"] * 100), "1")
+    assert len(store.get_job(job_id, "alice").device_name) <= 200
+
+
+def test_sql_metacharacters_are_data_not_sql(store):
+    evil = "'); DROP TABLE jobs;--"
+    job_id = store.create_job(evil, evil, evil)
+    assert store.get_job(job_id, evil).owner_id == evil
+    with pytest.raises(JobNotFound):
+        store.get_job(job_id, "x' OR '1'='1")
+    assert store.get_job(job_id, evil).id == job_id  # table survived
+
+
+def test_create_job_leaves_nothing_when_directory_setup_fails(store, monkeypatch):
+    def boom(self, job_dir):
+        job_dir.mkdir(mode=0o700)
+        raise OSError("disk full: /secret/path")
+
+    monkeypatch.setattr(JobStore, "_make_job_dirs", boom)
+    with pytest.raises(Exception) as err:
+        store.create_job("alice", "d", "1")
+    assert "secret" not in str(err.value)
+    assert [p.name for p in store._root.iterdir() if p.is_dir()] == []
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    conn.close()
+
+
+def test_set_keep_source_roundtrip(store, job):
+    store.set_keep_source(job, "alice", True)
+    assert store.get_job(job, "alice").keep_source is True
+    store.set_keep_source(job, "alice", False)
+    assert store.get_job(job, "alice").keep_source is False
+
+
+def test_set_keep_source_foreign_owner_raises(store, job):
+    with pytest.raises(JobNotFound):
+        store.set_keep_source(job, "mallory", True)
+
+
+# --------------------------------------------------------------- uploads
+
+def test_add_upload_stores_bytes_and_metadata(store, job, clock):
+    rec = store.add_upload(job, "alice", "requirements.txt", b"flask==1\n", InputKind.manifest)
+    assert rec.stored_name == f"{rec.id:04d}-requirements.txt"
+    assert (rec.job_id, rec.display_name, rec.kind, rec.size) == (job, "requirements.txt", InputKind.manifest, 9)
+    assert rec.created == T0
+    path = store.upload_path(job, "alice", rec.id)
+    assert path == _job_dir(store, job) / "uploads" / rec.stored_name
+    assert path.read_bytes() == b"flask==1\n"
+
+
+def test_sha256_is_of_the_stored_bytes(store, job):
+    import hashlib
+    rec = store.add_upload(job, "alice", "a.txt", b"hello", InputKind.document)
+    assert rec.sha256 == hashlib.sha256(b"hello").hexdigest()
+
+
+@pytest.mark.parametrize("filename, display, stem", [
+    ("../../etc/passwd", "passwd", "passwd"),
+    ("C:\\a\\b.txt", "b.txt", "b.txt"),
+    ("a/b/c.csv", "c.csv", "c.csv"),
+    (".hidden", "hidden", "hidden"),
+    ("a\x00b.txt", "ab.txt", "ab.txt"),
+    ("my  file (1).txt", "my file (1).txt", "my_file__1_.txt"),
+    ("\u202egnp.exe", "gnp.exe", "gnp.exe"),
+])
+def test_filename_is_reduced_to_a_safe_basename(store, job, filename, display, stem):
+    rec = store.add_upload(job, "alice", filename, b"x", InputKind.document)
+    assert rec.display_name == display
+    assert rec.stored_name == f"{rec.id:04d}-{stem}"
+    assert (_job_dir(store, job) / "uploads" / rec.stored_name).read_bytes() == b"x"
+
+
+def test_unicode_filename_stored_name_is_ascii_only(store, job):
+    rec = store.add_upload(job, "alice", "r\u00e9sum\u00e9-\u05e9\u05dc\u05d5\u05dd.pdf", b"x", InputKind.document)
+    assert re.fullmatch(r"\d{4}-[A-Za-z0-9._-]+", rec.stored_name)
+    assert rec.stored_name.endswith(".pdf")
+    assert "\u05e9" in rec.display_name  # display keeps the real characters
+
+
+def test_long_filename_is_capped_and_keeps_its_extension(store, job):
+    rec = store.add_upload(job, "alice", "x" * 500 + ".txt", b"x", InputKind.document)
+    assert len(rec.display_name) <= 120
+    assert rec.stored_name.endswith(".txt")
+    assert len(rec.stored_name) <= 110
+    assert (_job_dir(store, job) / "uploads" / rec.stored_name).exists()
+
+
+def test_display_name_credentials_are_scrubbed(store, job):
+    rec = store.add_upload(job, "alice", "https:__user:pw@h_x.txt", b"x", InputKind.document)
+    assert "pw@" not in rec.display_name
+    assert "pw@" not in _db_text(store._root).decode("latin-1")
+
+
+@pytest.mark.parametrize("filename", ["", "   ", "..", "...", ". . .", "a/", "dir\\", "\x00", "\u202e"])
+def test_unusable_filename_is_rejected_without_echo(store, job, filename):
+    with pytest.raises(UploadRejected) as err:
+        store.add_upload(job, "alice", filename, b"x", InputKind.document)
+    assert str(err.value) == "upload file name rejected"
+    assert list((_job_dir(store, job) / "uploads").iterdir()) == []
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_same_name_uploads_get_distinct_stored_names(store, job):
+    a = store.add_upload(job, "alice", "requirements.txt", b"a", InputKind.manifest)
+    b = store.add_upload(job, "alice", "requirements.txt", b"b", InputKind.manifest)
+    assert a.stored_name != b.stored_name
+    assert store.upload_path(job, "alice", a.id).read_bytes() == b"a"
+    assert store.upload_path(job, "alice", b.id).read_bytes() == b"b"
+
+
+def test_empty_upload_is_rejected(store, job):
+    with pytest.raises(UploadRejected, match="upload is empty"):
+        store.add_upload(job, "alice", "a.txt", b"", InputKind.document)
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_oversize_upload_is_rejected_and_leaves_nothing(tmp_path):
+    small = JobStore(tmp_path / "d", max_upload_bytes=10)
+    job_id = small.create_job("alice", "d", "1")
+    with pytest.raises(UploadRejected, match="upload too large"):
+        small.add_upload(job_id, "alice", "a.txt", b"x" * 11, InputKind.document)
+    assert small.add_upload(job_id, "alice", "b.txt", b"x" * 10, InputKind.document).size == 10  # boundary kept
+    assert [u.display_name for u in small.list_uploads(job_id, "alice")] == ["b.txt"]
+    assert len(list((small._root / job_id / "uploads").iterdir())) == 1
+
+
+def test_per_job_total_cap_is_enforced(tmp_path):
+    small = JobStore(tmp_path / "d", max_job_bytes=10)
+    job_id = small.create_job("alice", "d", "1")
+    small.add_upload(job_id, "alice", "a.txt", b"x" * 6, InputKind.document)
+    with pytest.raises(UploadRejected, match="job size limit"):
+        small.add_upload(job_id, "alice", "b.txt", b"x" * 5, InputKind.document)
+    assert len(small.list_uploads(job_id, "alice")) == 1
+    small.add_upload(job_id, "alice", "c.txt", b"x" * 4, InputKind.document)  # exactly at the cap
+
+
+def test_per_job_count_cap_is_enforced(tmp_path):
+    small = JobStore(tmp_path / "d", max_uploads_per_job=2)
+    job_id = small.create_job("alice", "d", "1")
+    small.add_upload(job_id, "alice", "a.txt", b"x", InputKind.document)
+    small.add_upload(job_id, "alice", "b.txt", b"x", InputKind.document)
+    with pytest.raises(UploadRejected, match="upload count limit"):
+        small.add_upload(job_id, "alice", "c.txt", b"x", InputKind.document)
+    assert len(small.list_uploads(job_id, "alice")) == 2
+
+
+def test_unknown_kind_is_rejected(store, job):
+    with pytest.raises(UploadRejected, match="unknown input kind"):
+        store.add_upload(job, "alice", "a.txt", b"x", "nonsense")
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_add_upload_foreign_owner_raises_job_not_found(store, job):
+    with pytest.raises(JobNotFound):
+        store.add_upload(job, "mallory", "a.txt", b"x", InputKind.document)
+    assert list((_job_dir(store, job) / "uploads").iterdir()) == []
+
+
+def test_add_upload_to_finalized_job_is_locked(store, job):
+    """Finalization is Task 12c; here the status is set with direct SQL."""
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    conn.execute("UPDATE jobs SET status = 'finalized' WHERE id = ?", (job,))
+    conn.commit()
+    conn.close()
+    with pytest.raises(JobLocked, match="job is finalized"):
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert list((_job_dir(store, job) / "uploads").iterdir()) == []
+
+
+def test_database_failure_after_the_file_write_removes_the_file(store, job, monkeypatch):
+    def boom(self, conn, seq, stored_name):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(JobStore, "_finish_upload", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert list((_job_dir(store, job) / "uploads").iterdir()) == []
+    monkeypatch.undo()
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_failed_file_write_leaves_no_row(store, job, monkeypatch):
+    def boom(fd, data):
+        raise OSError("no space left on /secret/path")
+
+    monkeypatch.setattr(store_module, "_write_all", boom)
+    with pytest.raises(Exception) as err:
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert "secret" not in str(err.value)
+    assert list((_job_dir(store, job) / "uploads").iterdir()) == []
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_preexisting_file_is_never_overwritten_or_removed(store, job):
+    victim = _job_dir(store, job) / "uploads" / "0001-a.txt"
+    victim.write_bytes(b"precious")
+    with pytest.raises(Exception):
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert victim.read_bytes() == b"precious"
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_symlinked_uploads_dir_is_refused(store, job, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    uploads = _job_dir(store, job) / "uploads"
+    uploads.rmdir()
+    uploads.symlink_to(outside)
+    with pytest.raises(UploadRejected):
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert list(outside.iterdir()) == []
+    assert store.list_uploads(job, "alice") == []
+
+
+def test_list_uploads_is_ordered_by_id(store, job):
+    names = ["c.txt", "a.txt", "b.txt"]
+    for n in names:
+        store.add_upload(job, "alice", n, b"x", InputKind.document)
+    listed = store.list_uploads(job, "alice")
+    assert [u.display_name for u in listed] == names
+    assert [u.id for u in listed] == sorted(u.id for u in listed)
+
+
+def test_list_uploads_foreign_owner_raises(store, job):
+    with pytest.raises(JobNotFound):
+        store.list_uploads(job, "mallory")
+
+
+def test_upload_path_of_another_jobs_upload_is_not_found(store, job):
+    other = store.create_job("alice", "d2", "1")
+    rec = store.add_upload(other, "alice", "a.txt", b"x", InputKind.document)
+    with pytest.raises(JobNotFound):
+        store.upload_path(job, "alice", rec.id)
+
+
+def test_upload_path_foreign_owner_and_unknown_upload_not_found(store, job):
+    rec = store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    with pytest.raises(JobNotFound):
+        store.upload_path(job, "mallory", rec.id)
+    with pytest.raises(JobNotFound):
+        store.upload_path(job, "alice", rec.id + 100)
+
+
+def test_upload_path_refuses_a_stored_file_replaced_by_a_symlink(store, job, tmp_path):
+    rec = store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    target = store.upload_path(job, "alice", rec.id)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("s")
+    target.unlink()
+    target.symlink_to(secret)
+    with pytest.raises(JobNotFound):
+        store.upload_path(job, "alice", rec.id)
+
+
+def test_concurrent_uploads_get_distinct_names_and_rows(store, job):
+    results, errors = [], []
+
+    def work(i):
+        try:
+            results.append(store.add_upload(job, "alice", "same.txt", bytes([65 + i]), InputKind.document))
+        except Exception as e:  # pragma: no cover - failure path
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len({r.stored_name for r in results}) == 8
+    assert len(store.list_uploads(job, "alice")) == 8
+    assert len(list((_job_dir(store, job) / "uploads").iterdir())) == 8
+
+
+# ------------------------------------------------- purge / delete / retention
+
+def test_purge_source_archives_removes_only_sources_and_work(store, job):
+    src = store.add_upload(job, "alice", "src.zip", b"zipdata", InputKind.source_archive)
+    keep = store.add_upload(job, "alice", "req.txt", b"flask", InputKind.manifest)
+    work = _job_dir(store, job) / "work"
+    (work / "sub").mkdir()
+    (work / "sub" / "extracted.c").write_text("int main;")
+    store.purge_source_archives(job, "alice")
+    uploads = _job_dir(store, job) / "uploads"
+    assert not (uploads / src.stored_name).exists()
+    assert (uploads / keep.stored_name).read_bytes() == b"flask"
+    assert list(work.iterdir()) == []
+    assert work.is_dir()
+    by_id = {u.id: u for u in store.list_uploads(job, "alice")}
+    assert by_id[src.id].purged is True
+    assert by_id[keep.id].purged is False
+    with pytest.raises(JobNotFound):
+        store.upload_path(job, "alice", src.id)
+
+
+def test_purge_source_archives_is_idempotent(store, job):
+    store.add_upload(job, "alice", "src.zip", b"zipdata", InputKind.source_archive)
+    store.purge_source_archives(job, "alice")
+    store.purge_source_archives(job, "alice")
+    assert (_job_dir(store, job) / "work").is_dir()
+
+
+def test_purged_upload_no_longer_counts_toward_job_caps(tmp_path):
+    small = JobStore(tmp_path / "d", max_job_bytes=10)
+    job_id = small.create_job("alice", "d", "1")
+    small.add_upload(job_id, "alice", "s.zip", b"x" * 10, InputKind.source_archive)
+    small.purge_source_archives(job_id, "alice")
+    small.add_upload(job_id, "alice", "b.txt", b"x" * 10, InputKind.document)
+
+
+def test_purge_source_archives_foreign_owner_raises_and_keeps_data(store, job):
+    rec = store.add_upload(job, "alice", "src.zip", b"z", InputKind.source_archive)
+    with pytest.raises(JobNotFound):
+        store.purge_source_archives(job, "mallory")
+    assert store.upload_path(job, "alice", rec.id).exists()
+
+
+def test_purge_source_archives_does_not_follow_a_symlink_in_work(store, job, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    (_job_dir(store, job) / "work" / "link").symlink_to(outside)
+    store.purge_source_archives(job, "alice")
+    assert outside.read_text() == "keep"
+    assert list((_job_dir(store, job) / "work").iterdir()) == []
+
+
+def test_delete_job_removes_directory_and_rows(store, job):
+    store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+    with pytest.raises(JobNotFound):
+        store.get_job(job, "alice")
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 0
+    conn.close()
+
+
+def test_delete_job_is_idempotent(store, job):
+    store.delete_job(job, "alice")
+    store.delete_job(job, "alice")
+
+
+def test_delete_job_by_a_foreign_owner_changes_nothing(store, job):
+    store.delete_job(job, "mallory")
+    assert store.get_job(job, "alice").id == job
+    assert _job_dir(store, job).is_dir()
+
+
+def test_delete_job_does_not_follow_symlinks_planted_in_work(store, job, tmp_path):
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("keep")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "f").write_text("keep too")
+    work = _job_dir(store, job) / "work"
+    (work / "file_link").symlink_to(outside_file)
+    (work / "dir_link").symlink_to(outside_dir)
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+    assert outside_file.read_text() == "keep"
+    assert (outside_dir / "f").read_text() == "keep too"
+
+
+def test_delete_job_when_the_job_directory_is_itself_a_symlink(store, job, tmp_path):
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "f").write_text("keep")
+    jdir = _job_dir(store, job)
+    for p in sorted(jdir.rglob("*"), reverse=True):
+        p.rmdir()
+    jdir.rmdir()
+    jdir.symlink_to(outside)
+    store.delete_job(job, "alice")
+    assert not jdir.exists() and not jdir.is_symlink()
+    assert (outside / "f").read_text() == "keep"
+
+
+def test_delete_job_failure_keeps_the_rows_so_it_can_be_retried(store, job, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("busy: /secret/path")
+
+    monkeypatch.setattr(store_module.shutil, "rmtree", boom)
+    with pytest.raises(Exception) as err:
+        store.delete_job(job, "alice")
+    assert "secret" not in str(err.value)
+    monkeypatch.undo()
+    assert store.get_job(job, "alice").id == job
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+
+
+def test_deleted_data_does_not_linger_in_the_database_file(store):
+    job_id = store.create_job("alice", "Distinctive-Device-Name", "1")
+    assert b"Distinctive-Device-Name" in _db_text(store._root)
+    store.delete_job(job_id, "alice")
+    assert b"Distinctive-Device-Name" not in _db_text(store._root)
+
+
+def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
+    """Pinned: a job whose age equals max_age_days is expired (age >= limit)."""
+    old = store.create_job("alice", "old", "1")
+    clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
+    young = store.create_job("alice", "young", "1")
+    clock.t = T0 + timedelta(days=7)
+    assert store.purge_expired(7) == [old]
+    assert not _job_dir(store, old).exists()
+    assert store.get_job(young, "alice").id == young
+
+
+def test_purge_expired_one_second_short_of_the_limit_is_kept(store, clock):
+    job_id = store.create_job("alice", "d", "1")
+    clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
+    assert store.purge_expired(7) == []
+    assert store.get_job(job_id, "alice").id == job_id
+
+
+def test_purge_expired_also_deletes_finalized_jobs(store, clock):
+    job_id = store.create_job("alice", "d", "1")
+    store.add_upload(job_id, "alice", "a.txt", b"x", InputKind.document)
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    conn.execute("UPDATE jobs SET status = 'finalized' WHERE id = ?", (job_id,))
+    conn.commit()
+    conn.close()
+    clock.t = T0 + timedelta(days=30)
+    assert store.purge_expired(30) == [job_id]
+    assert not _job_dir(store, job_id).exists()
+
+
+@pytest.mark.parametrize("days", [0, -1])
+def test_purge_expired_requires_at_least_one_day(store, days):
+    with pytest.raises(ValueError, match="max_age_days must be at least 1"):
+        store.purge_expired(days)
+
+
+# ---------------------------------------------------------- permissions
+
+def test_directories_are_0700_and_files_0600(store, job):
+    rec = store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
+    jdir = _job_dir(store, job)
+    assert mode(store._root) == 0o700
+    assert mode(jdir) == mode(jdir / "uploads") == mode(jdir / "work") == 0o700
+    assert mode(jdir / "uploads" / rec.stored_name) == 0o600
+    assert mode(store._root / "jobs.sqlite3") == 0o600
+
+
+def test_permissions_hold_under_a_permissive_umask(tmp_path):
+    old = os.umask(0o000)
+    try:
+        s = JobStore(tmp_path / "d")
+        job_id = s.create_job("alice", "d", "1")
+        rec = s.add_upload(job_id, "alice", "a.txt", b"x", InputKind.document)
+    finally:
+        os.umask(old)
+    jdir = s._root / job_id
+    assert stat.S_IMODE(jdir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((jdir / "uploads").stat().st_mode) == 0o700
+    assert stat.S_IMODE((jdir / "uploads" / rec.stored_name).stat().st_mode) == 0o600
+    assert stat.S_IMODE((s._root / "jobs.sqlite3").stat().st_mode) == 0o600

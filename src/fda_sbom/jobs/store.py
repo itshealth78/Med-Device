@@ -1,0 +1,441 @@
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import unicodedata
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from pathlib import Path
+
+from fda_sbom.inputs.sanitize import MAX_INPUT, safe_text
+from fda_sbom.jobs.errors import JobError, JobLocked, JobNotFound, UploadRejected
+
+# Everything under the data directory is customer-confidential: ids are unguessable, paths
+# are verified, nothing follows symlinks, and no exception carries a name, owner id or path.
+
+NOT_FOUND = "job not found"
+STORAGE = "job storage error"
+BAD_NAME = "upload file name rejected"
+EMPTY = "upload is empty"
+TOO_LARGE = "upload too large"
+JOB_FULL = "job size limit exceeded"
+TOO_MANY = "upload count limit exceeded"
+BAD_KIND = "unknown input kind"
+LOCKED = "job is finalized"
+
+SCHEMA_VERSION = 1
+_ID = re.compile(r"[0-9a-f]{32}")
+_STORED_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+MAX_OWNER = 128
+MAX_TEXT = 200
+MAX_DISPLAY = 120
+MAX_FILENAME_SCAN = 1000  # longer names are cut before scrubbing; no real file name is this long
+STORED_STEM = 80
+STORED_EXT = 16
+
+_SCHEMA = ("""
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    build_version TEXT NOT NULL,
+    created TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    keep_source INTEGER NOT NULL DEFAULT 0,
+    finalized_by TEXT,
+    finalized_at TEXT
+)""", """
+CREATE TABLE uploads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created TEXT NOT NULL,
+    purged INTEGER NOT NULL DEFAULT 0
+)""", "CREATE INDEX uploads_job ON uploads(job_id)")
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class InputKind(str, Enum):
+    manifest = "manifest"
+    existing_sbom = "existing_sbom"
+    container = "container"
+    binary = "binary"
+    source_archive = "source_archive"
+    document = "document"
+    questionnaire = "questionnaire"
+
+
+@dataclass(frozen=True)
+class JobRecord:
+    id: str
+    owner_id: str
+    device_name: str
+    build_version: str
+    created: datetime
+    status: str
+    keep_source: bool
+    finalized_by: str | None
+    finalized_at: datetime | None
+
+
+@dataclass(frozen=True)
+class UploadRecord:
+    id: int
+    job_id: str
+    display_name: str
+    stored_name: str
+    kind: InputKind
+    size: int
+    sha256: str
+    created: datetime
+    purged: bool = False
+
+
+def _time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def _job(row: sqlite3.Row) -> JobRecord:
+    return JobRecord(row["id"], row["owner_id"], row["device_name"], row["build_version"],
+                     _time(row["created"]), row["status"], bool(row["keep_source"]),
+                     row["finalized_by"], _time(row["finalized_at"]))
+
+
+def _upload(row: sqlite3.Row) -> UploadRecord:
+    return UploadRecord(row["id"], row["job_id"], row["display_name"], row["stored_name"],
+                        InputKind(row["kind"]), row["size"], row["sha256"], _time(row["created"]),
+                        bool(row["purged"]))
+
+
+def _check_id(job_id: object) -> str:
+    """Raised before any database or filesystem access: the id becomes a path component."""
+    if not isinstance(job_id, str) or not _ID.fullmatch(job_id):
+        raise JobNotFound(NOT_FOUND)
+    return job_id
+
+
+def _make_private_dir(path: Path) -> None:
+    os.mkdir(path, 0o700)
+    os.chmod(path, 0o700)  # the umask may have loosened it
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    os.fsync(fd)
+
+
+def _remove_tree(path: Path) -> None:
+    """Delete a directory tree without following symlinks. A symlink in place of the
+    directory is unlinked, never entered."""
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+    except OSError:
+        raise JobError(STORAGE) from None
+
+
+def _basename(filename: str) -> str:
+    """Last path component (either separator) without control/format characters (NUL, bidi
+    overrides), leading dots/spaces, or runs of whitespace. "" when nothing usable is left."""
+    last = re.split(r"[/\\]", filename)[-1]
+    kept = "".join(ch for ch in last if unicodedata.category(ch)[0] != "C" or ch in "\t\n\r ")
+    return " ".join(kept.split()).lstrip(". ").rstrip(". ")
+
+
+def _stored_part(base: str) -> str:
+    safe = _STORED_CHARS.sub("_", base)
+    stem, dot, ext = safe.rpartition(".")
+    if not dot or not stem:
+        return safe[:STORED_STEM]
+    return stem[:STORED_STEM] + "." + ext[:STORED_EXT]
+
+
+class JobStore:
+    def __init__(self, data_dir: Path, *, now: Callable[[], datetime] = utc_now,
+                 max_upload_bytes: int = 100 * 1024 * 1024, max_job_bytes: int = 500 * 1024 * 1024,
+                 max_uploads_per_job: int = 200):
+        self._now = now
+        self._max_upload = max_upload_bytes
+        self._max_job = max_job_bytes
+        self._max_uploads = max_uploads_per_job
+        data_dir = Path(data_dir)
+        try:
+            data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._root = data_dir.resolve()
+            os.chmod(self._root, 0o700)
+            self._db = self._root / "jobs.sqlite3"
+            os.close(os.open(self._db, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600))
+            os.chmod(self._db, 0o600)  # -wal and -shm inherit the main file's mode
+        except OSError:
+            raise JobError(STORAGE) from None
+        self._init_schema()
+
+    # ------------------------------------------------------------ database
+
+    @contextmanager
+    def _conn(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """One connection per call (thread safe). write=True holds the write lock for the
+        whole block, so check-then-act sequences (caps, locked state, file writes) are
+        serialized, and commits at the end or rolls back on any exception."""
+        conn = sqlite3.connect(self._db, timeout=30, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA secure_delete=ON")  # deleted rows are zeroed in the file
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._conn(write=True) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                for statement in _SCHEMA:
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                raise JobError("unsupported job store schema version")
+        with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+
+    def _owned(self, conn: sqlite3.Connection, job_id: str, owner_id: str) -> sqlite3.Row:
+        """The job row, or JobNotFound: the same error for unknown and foreign jobs."""
+        _check_id(job_id)
+        row = None
+        if isinstance(owner_id, str):
+            row = conn.execute("SELECT * FROM jobs WHERE id = ? AND owner_id = ?",
+                               (job_id, owner_id)).fetchone()
+        if row is None:
+            raise JobNotFound(NOT_FOUND)
+        return row
+
+    # --------------------------------------------------------------- paths
+
+    def _job_dir(self, job_id: str) -> Path:
+        return self._root / job_id
+
+    def _sub_dir(self, job_id: str, name: str) -> Path | None:
+        """<job>/uploads or <job>/work if it really is that directory (no symlink on the way)."""
+        path = self._job_dir(job_id) / name
+        return path if Path(os.path.realpath(path)) == path else None
+
+    def _make_job_dirs(self, job_dir: Path) -> None:
+        _make_private_dir(job_dir)
+        _make_private_dir(job_dir / "uploads")
+        _make_private_dir(job_dir / "work")
+
+    # ---------------------------------------------------------------- jobs
+
+    def create_job(self, owner_id: str, device_name: str, build_version: str) -> str:
+        if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > MAX_OWNER:
+            raise ValueError("invalid owner id")
+        # customer text: store only the scrubbed value, never the raw credential-bearing one
+        device = safe_text(str(device_name), MAX_TEXT)
+        version = safe_text(str(build_version), MAX_TEXT)
+        job_id = uuid.uuid4().hex
+        job_dir = self._job_dir(job_id)
+        try:
+            with self._conn(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO jobs (id, owner_id, device_name, build_version, created, status, keep_source)"
+                    " VALUES (?, ?, ?, ?, ?, 'open', 0)",
+                    (job_id, owner_id, device, version, self._stamp()))
+                self._make_job_dirs(job_dir)
+        except BaseException as e:
+            _remove_tree(job_dir)
+            if isinstance(e, OSError):
+                raise JobError(STORAGE) from None
+            raise
+        return job_id
+
+    def _stamp(self) -> str:
+        t = self._now()
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
+
+    def get_job(self, job_id: str, owner_id: str) -> JobRecord:
+        _check_id(job_id)
+        with self._conn() as conn:
+            return _job(self._owned(conn, job_id, owner_id))
+
+    def set_keep_source(self, job_id: str, owner_id: str, keep: bool) -> None:
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            self._owned(conn, job_id, owner_id)
+            conn.execute("UPDATE jobs SET keep_source = ? WHERE id = ?", (1 if keep else 0, job_id))
+
+    # ------------------------------------------------------------- uploads
+
+    def add_upload(self, job_id: str, owner_id: str, filename: str, data: bytes,
+                   kind: InputKind) -> UploadRecord:
+        _check_id(job_id)
+        created: Path | None = None
+        try:
+            with self._conn(write=True) as conn:
+                job = self._owned(conn, job_id, owner_id)
+                if job["status"] != "open":
+                    raise JobLocked(LOCKED)
+                kind = self._kind(kind)
+                base = self._filename(filename)
+                if not data:
+                    raise UploadRejected(EMPTY)
+                if len(data) > self._max_upload:
+                    raise UploadRejected(TOO_LARGE)
+                count, total = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM uploads WHERE job_id = ? AND purged = 0",
+                    (job_id,)).fetchone()
+                if count + 1 > self._max_uploads:
+                    raise UploadRejected(TOO_MANY)
+                if total + len(data) > self._max_job:
+                    raise UploadRejected(JOB_FULL)
+                uploads = self._sub_dir(job_id, "uploads")
+                if uploads is None:
+                    raise UploadRejected(STORAGE)
+                display = safe_text(base, MAX_INPUT)
+                if len(display) > MAX_DISPLAY:
+                    display = display[:MAX_DISPLAY - 1] + "…"
+                digest = hashlib.sha256(data).hexdigest()
+                stamp = self._stamp()
+                seq = conn.execute(
+                    "INSERT INTO uploads (job_id, display_name, stored_name, kind, size, sha256, created)"
+                    " VALUES (?, ?, '', ?, ?, ?, ?)",
+                    (job_id, display or "unnamed", kind.value, len(data), digest, stamp)).lastrowid
+                stored = f"{seq:04d}-{_stored_part(base)}"
+                path = uploads / stored
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                created = path
+                try:
+                    os.fchmod(fd, 0o600)
+                    _write_all(fd, data)
+                finally:
+                    os.close(fd)
+                self._finish_upload(conn, seq, stored)
+        except BaseException as e:
+            if created is not None:
+                created.unlink(missing_ok=True)  # only ever a file this call created (O_EXCL)
+            if isinstance(e, OSError):
+                raise JobError(STORAGE) from None
+            raise
+        return UploadRecord(seq, job_id, display or "unnamed", stored, kind, len(data), digest,
+                            datetime.fromisoformat(stamp))
+
+    def _finish_upload(self, conn: sqlite3.Connection, seq: int, stored_name: str) -> None:
+        conn.execute("UPDATE uploads SET stored_name = ? WHERE id = ?", (stored_name, seq))
+
+    @staticmethod
+    def _kind(kind: object) -> InputKind:
+        try:
+            return InputKind(kind)
+        except ValueError:
+            raise UploadRejected(BAD_KIND) from None
+
+    @staticmethod
+    def _filename(filename: object) -> str:
+        base = _basename(filename[:MAX_FILENAME_SCAN]) if isinstance(filename, str) else ""
+        if not base:
+            raise UploadRejected(BAD_NAME)
+        return base
+
+    def list_uploads(self, job_id: str, owner_id: str) -> list[UploadRecord]:
+        _check_id(job_id)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+            rows = conn.execute("SELECT * FROM uploads WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
+        return [_upload(r) for r in rows]
+
+    def upload_path(self, job_id: str, owner_id: str, upload_id: int) -> Path:
+        _check_id(job_id)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+            row = None
+            if isinstance(upload_id, int) and not isinstance(upload_id, bool):
+                row = conn.execute("SELECT stored_name, purged FROM uploads WHERE id = ? AND job_id = ?",
+                                   (upload_id, job_id)).fetchone()
+        uploads = self._sub_dir(job_id, "uploads")
+        if row is None or row["purged"] or uploads is None:
+            raise JobNotFound(NOT_FOUND)
+        path = uploads / row["stored_name"]
+        try:
+            regular = os.path.dirname(os.path.realpath(path)) == str(uploads) and \
+                os.lstat(path).st_mode & 0o170000 == 0o100000  # a regular file, not a symlink
+        except OSError:
+            regular = False
+        if not regular:
+            raise JobNotFound(NOT_FOUND)
+        return path
+
+    # ----------------------------------------------------- purge and delete
+
+    def purge_source_archives(self, job_id: str, owner_id: str) -> None:
+        _check_id(job_id)
+        try:
+            with self._conn(write=True) as conn:
+                self._owned(conn, job_id, owner_id)
+                uploads = self._sub_dir(job_id, "uploads")
+                rows = conn.execute("SELECT id, stored_name FROM uploads WHERE job_id = ? AND kind = ?"
+                                    " AND purged = 0", (job_id, InputKind.source_archive.value)).fetchall()
+                for row in rows:
+                    if uploads is not None:
+                        (uploads / row["stored_name"]).unlink(missing_ok=True)
+                    conn.execute("UPDATE uploads SET purged = 1 WHERE id = ?", (row["id"],))
+                work = self._job_dir(job_id) / "work"
+                _remove_tree(work)
+                _make_private_dir(work)
+        except OSError:
+            raise JobError(STORAGE) from None
+
+    def delete_job(self, job_id: str, owner_id: str) -> None:
+        """Idempotent. A job that is gone, or is not this owner's, is a no-op: the caller
+        learns nothing about other owners' jobs."""
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            try:
+                self._owned(conn, job_id, owner_id)
+            except JobNotFound:
+                return
+            self._remove(conn, job_id)
+
+    def _remove(self, conn: sqlite3.Connection, job_id: str) -> None:
+        # files first: if this fails the rows remain and the delete can be retried
+        _remove_tree(self._job_dir(job_id))
+        conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+
+    def purge_expired(self, max_age_days: int) -> list[str]:
+        """Delete every job whose age is at least max_age_days (the boundary is inclusive),
+        finalized or not. Returns the deleted ids."""
+        if not isinstance(max_age_days, int) or max_age_days < 1:
+            raise ValueError("max_age_days must be at least 1")
+        cutoff = datetime.fromisoformat(self._stamp()) - timedelta(days=max_age_days)
+        with self._conn() as conn:
+            rows = conn.execute("SELECT id, created FROM jobs ORDER BY created, id").fetchall()
+        deleted = []
+        for row in rows:
+            if _time(row["created"]) <= cutoff:
+                with self._conn(write=True) as conn:
+                    self._remove(conn, row["id"])
+                deleted.append(row["id"])
+        return deleted
