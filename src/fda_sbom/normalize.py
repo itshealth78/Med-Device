@@ -1,4 +1,5 @@
 import re
+from urllib.parse import unquote
 from dataclasses import dataclass
 
 from fda_sbom.model import Component, Origin, SupportLevel, UnknownInfo, Reason
@@ -13,33 +14,60 @@ class Conflict:
 
 
 def _squash(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    # never empty: names with no ASCII alphanumerics (CJK, pure punctuation)
+    # fall back to the stripped lowercase text so they stay distinct
+    return re.sub(r"[^a-z0-9]", "", text.lower()) or text.strip().lower() or text
 
 
-def _name_from_identifier(value: str) -> str | None:
-    """Product name from a purl or CPE string, None if value is neither."""
+def _parse_identifier(value: str) -> tuple[str, str | None] | None:
+    """(key, version) from a purl or CPE string, None if value is neither."""
     v = value.strip()
-    if v.lower().startswith("pkg:"):
-        path = v[4:].split("?")[0].split("#")[0]
-        path = path.split("@")[0]
-        return path.rsplit("/", 1)[-1] or None
-    if v.lower().startswith("cpe:2.3:"):
+    low = v.lower()
+    if low.startswith("pkg:"):
+        path = v[4:].split("#")[0].split("?")[0]
+        # version "@" follows the last "/" (an unencoded "@types" namespace is common)
+        head, slash, tail = path.rpartition("/")
+        tail, _, version = tail.partition("@")
+        path = head + slash + tail
+        segments = [unquote(s) for s in path.split("/") if s][1:]  # drop purl type
+        if not segments:
+            return None
+        key = "/".join(_squash(s) for s in segments)  # namespace stays in the key
+        return key, unquote(version) or None
+    if low.startswith("cpe:2.3:"):
         parts = v.split(":")
-        return parts[4] if len(parts) > 4 and parts[4] else None
-    if v.lower().startswith("cpe:/"):
+        product = parts[4] if len(parts) > 4 else ""
+        version = parts[5] if len(parts) > 5 else ""
+    elif low.startswith("cpe:/"):
         parts = v[5:].split(":")
-        return parts[1] if len(parts) > 1 and parts[1] else None
-    return None
+        product = parts[1] if len(parts) > 1 else ""
+        version = parts[2] if len(parts) > 2 else ""
+    else:
+        return None
+    if not product:
+        return None
+    return _squash(product), (version if version not in ("", "*", "-") else None)
 
 
 def identity_key(name: str, producer: str | None, identifiers: list[str]) -> str:
     # producer is accepted for the interface but not part of the key: sources
     # often omit it, and including it would split one component into two.
     for ident in identifiers:
-        found = _name_from_identifier(ident)
-        if found:
-            return _squash(found)
-    return _squash(_name_from_identifier(name) or name)
+        parsed = _parse_identifier(ident)
+        if parsed:
+            return parsed[0]
+    parsed = _parse_identifier(name)
+    return parsed[0] if parsed else _squash(name)
+
+
+def _embedded_versions(c: Component) -> list[str]:
+    """Versions carried by a component's purl/CPE identifiers or purl-as-name."""
+    out = []
+    for value in [c.name, *c.identifiers]:
+        parsed = _parse_identifier(value)
+        if parsed and parsed[1]:
+            out.append(parsed[1])
+    return out
 
 
 def _dedupe(items: list) -> list:
@@ -63,6 +91,9 @@ def _merge_group(key: str, group: list[Component]) -> tuple[Component, Conflict 
     first = group[0]
     out = first.model_copy(deep=True)
     out.id = key
+    # display name: first non-purl name, else the name parsed out of the purl
+    plain = [c.name for c in group if _parse_identifier(c.name) is None]
+    out.name = plain[0] if plain else unquote(first.name.split("@")[0].rsplit("/", 1)[-1])
 
     for c in group[1:]:
         if out.producer is None and c.producer is not None:
@@ -93,8 +124,11 @@ def _merge_group(key: str, group: list[Component]) -> tuple[Component, Conflict 
 
     details: dict[str, list[str]] = {}
     for c in group:
+        candidates = _embedded_versions(c)
         if c.version != UNKNOWN:
-            details.setdefault(c.version, []).extend(p.detail for p in c.provenance)
+            candidates.append(c.version)
+        for version in candidates:
+            details.setdefault(version, []).extend(p.detail for p in c.provenance)
     versions = {v: ", ".join(_dedupe(d)) for v, d in details.items()}
     conflict: Conflict | None = None
     if len(versions) == 1:

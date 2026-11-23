@@ -76,3 +76,57 @@ def test_failed_lookup_not_replaced():
     merged, _ = merge([a, b])
     assert merged[0].lookup_status["vuln"] == "failed"
     assert merged[0].lookup_status["support"] == "ok"
+
+
+def test_purl_namespace_kept_in_key():
+    merged, conflicts = merge([
+        comp("pkg:npm/@types/node@1.0.0"),
+        comp("pkg:npm/node@2.0.0"),
+        comp("pkg:maven/org.a/core@1"),
+        comp("pkg:maven/org.b/core@2"),
+    ])
+    assert len(merged) == 4
+    assert conflicts == []
+
+
+def test_purl_percent_decoded():
+    assert identity_key("pkg:npm/%40types/node", None, []) == identity_key(
+        "pkg:npm/@types/node", None, []
+    )
+
+
+def test_purl_version_conflicts_with_explicit_version():
+    merged, conflicts = merge([
+        comp("pkg:generic/openssl@1.1.1k", detail="a.json"),
+        comp("openssl", "1.1.1l", detail="b.json"),
+    ])
+    assert len(merged) == 1
+    assert merged[0].version == "unknown"
+    assert conflicts[0].versions == {"1.1.1k": "a.json", "1.1.1l": "b.json"}
+
+
+def test_identifier_purl_version_conflicts_and_agreement():
+    _, conflicts = merge([
+        comp("openssl", "1.1.1l", identifiers=["pkg:generic/openssl@1.1.1k"]),
+    ])
+    assert set(conflicts[0].versions) == {"1.1.1k", "1.1.1l"}
+    merged, conflicts = merge([
+        comp("pkg:generic/openssl@1.1.1k"),
+        comp("openssl", "1.1.1k", detail="b.json"),
+    ])
+    assert merged[0].version == "1.1.1k"
+    assert conflicts == []
+
+
+def test_display_name_prefers_non_purl():
+    merged, _ = merge([comp("pkg:generic/openssl@1.1.1k"), comp("OpenSSL", detail="b")])
+    assert merged[0].name == "OpenSSL"
+    merged, _ = merge([comp("pkg:generic/openssl@1.1.1k")])
+    assert merged[0].name == "openssl"
+
+
+def test_empty_key_falls_back_to_raw_name():
+    merged, _ = merge([comp("日本語"), comp("中文"), comp("+++"), comp("---")])
+    assert len(merged) == 4
+    assert all(m.id for m in merged)
+    assert identity_key("日本語", None, []) != identity_key("中文", None, [])
