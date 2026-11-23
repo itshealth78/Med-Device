@@ -1,5 +1,3 @@
-from datetime import date
-
 from jinja2 import Environment, PackageLoader, select_autoescape
 
 from fda_sbom.gaps import KIND_ORDER, Completeness, Gap
@@ -7,8 +5,12 @@ from fda_sbom.inputs.sanitize import safe_text
 from fda_sbom.model import Component, SbomDocument, SupportLevel
 
 DRAFT_SENTENCE = "Draft prepared by software. The manufacturer reviews, owns, and submits this document."
-VULN_WARNING = ("were NOT assessed for known vulnerabilities. Absence of vulnerability "
-                "entries for them does not mean none exist.")
+ABSENCE = "Absence of vulnerability entries for them does not mean none exist."
+PARTIAL_REASONS = {
+    "vuln_lookup": "package identifier names a different version than the component",
+    "vuln_ids_dropped": "some vulnerability identifiers were dropped as malformed",
+}
+PATCHED_NOTE = "(locally patched component: matching against upstream versions is unreliable)"
 SOURCES = "OSV, CISA KEV"
 SUPPORT_SOURCE = "endoflife.date"
 
@@ -88,7 +90,31 @@ def _vuln_status(c: Component) -> str:
     status = c.lookup_status.get("vuln", "not_run")
     if status == "ok":
         return "ok"
-    return "lookup failed" if status == "failed" else "not run"
+    if status == "failed":
+        return "lookup failed"
+    flag = c.unknown_fields.get("vuln_lookup")
+    if flag is not None and flag.justification.strip():
+        return f"not run ({_text(flag.justification, 300)})"
+    return "not run (version unknown)" if c.version == "unknown" else "not run"
+
+
+def _partial_reasons(c: Component) -> list[str]:
+    if c.lookup_status.get("vuln") != "ok":
+        return []
+    return [PARTIAL_REASONS[k] for k in ("vuln_lookup", "vuln_ids_dropped") if k in c.unknown_fields]
+
+
+def _display(value: str, limit: int = 200) -> str:
+    """safe_text, but a long unbroken value is hard-cut so it stays identifiable."""
+    text = safe_text(value, limit)
+    if text in ("", "\u2026") and value.strip():
+        printable = "".join(ch for ch in value if ch.isprintable())
+        return printable[: limit - 1] + "\u2026" if len(printable) > limit else printable
+    return text
+
+
+def _plural(n: int, noun: str = "component") -> str:
+    return f"{n} {noun} was" if n == 1 else f"{n} {noun}s were"
 
 
 def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness) -> str:
@@ -98,22 +124,24 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
         first_index.setdefault(c.id, i)
 
     rows = []
-    vuln_dates: list[date] = []
     for i, c in enumerate(comps):
         status = _vuln_status(c)
-        vuln_dates.extend(v.looked_up_on for v in c.vulnerabilities)
         mitigation = c.unknown_fields.get("mitigation")
         rows.append({
             "i": i,
-            "name": _text(c.name),
+            "name": _display(c.name),
             "version": _text(c.version),
             "producer": _text(c.producer) if c.producer else "unknown",
             "origin": c.origin.value,
-            "identifiers": [_text(x, 300) for x in c.identifiers],
+            "identifiers": [x if len(x) <= 200 else x[:199] + "\u2026" for x in c.identifiers],
             "sources": sorted({p.source for p in c.provenance}),
             "confidence": sorted({p.confidence.value for p in c.provenance}),
             "gap_count": 0,
             "vuln_status": status,
+            "partial": _partial_reasons(c),
+            "patched": "upstream_match" in c.unknown_fields,
+            "support_from_input": c.lookup_status.get("support") == "failed"
+            and c.support_level != SupportLevel.unknown,
             "vulns": [{"id": _text(v.id), "source": _text(v.source), "kev": v.in_kev,
                        "date": v.looked_up_on.isoformat(),
                        "rationale": _text(v.customer_rationale, 1000)}
@@ -133,7 +161,9 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
         by_kind.setdefault(g.kind, []).append({
             "key": g.key,
             "anchor": f"c{idx}" if idx is not None else "",
-            "name": _text(comps[idx].name) if idx is not None else "",
+            "name": _display(comps[idx].name) if idx is not None else "",
+            "orphan": _text(g.component_id) if g.component_id is not None and idx is None else "",
+            "doc_level": g.component_id is None,
             "version": _text(comps[idx].version) if idx is not None else "",
             "field": _text(g.field),
             "reason": g.reason.value,
@@ -145,7 +175,19 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
               for k in [*KIND_ORDER, *sorted(set(by_kind) - set(KIND_ORDER))] if k in by_kind]
 
     not_covered = [r for r in rows if r["vuln_status"] != "ok"]
-    any_ok = any(r["vuln_status"] == "ok" for r in rows)
+    partly = [r for r in rows if r["vuln_status"] == "ok" and r["partial"]]
+    if not_covered and partly:
+        warning = (f"{_plural(len(not_covered))} NOT assessed for known vulnerabilities and "
+                   f"{_plural(len(partly))} only partly assessed. {ABSENCE}")
+    elif not_covered:
+        warning = f"{_plural(len(not_covered))} NOT assessed for known vulnerabilities. {ABSENCE}"
+    elif partly:
+        warning = f"{_plural(len(partly))} only partly assessed for known vulnerabilities. {ABSENCE}"
+    else:
+        warning = ""
+    ok_idx = [i for i, r in enumerate(rows) if r["vuln_status"] == "ok"]
+    any_ok = bool(ok_idx)
+    vuln_dates = [v.looked_up_on for i in ok_idx for v in comps[i].vulnerabilities]
     any_support_ok = any(c.lookup_status.get("support") == "ok" for c in comps)
     created = doc.created.date().isoformat()
     sources = []
@@ -157,9 +199,8 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
     return _env.get_template("report.html.j2").render(
         device=_text(doc.device_name), build=_text(doc.build_version, 1024), created=created,
         draft=DRAFT_SENTENCE, done=completeness, rows=rows, groups=groups,
-        not_covered=not_covered, vuln_warning=VULN_WARNING, any_ok=any_ok,
-        sources=sources, vuln_sources=SOURCES,
+        not_covered=not_covered, partly=partly, warning=warning, any_ok=any_ok,
+        sources=sources, vuln_sources=SOURCES, patched_note=PATCHED_NOTE,
         earliest=min(vuln_dates).isoformat() if vuln_dates else "",
         latest=max(vuln_dates).isoformat() if vuln_dates else "",
-        lookup_date=max(vuln_dates).isoformat() if vuln_dates else created,
     )

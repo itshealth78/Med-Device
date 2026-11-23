@@ -23,8 +23,7 @@ from fda_sbom.model import (
 from fda_sbom.report import DRAFT_SENTENCE, render_report
 
 TODAY = date(2026, 11, 23)
-FORBIDDEN = re.compile(r"approved|cleared|clearance|guarantee|compliant|certified|validated",
-                       re.IGNORECASE)
+FORBIDDEN = ("approv", "certif", "validat", "complian", "guarant", "clearance", "cleared")
 
 
 def comp(cid="c1", **kw) -> Component:
@@ -87,7 +86,8 @@ def test_header_shows_device_build_and_date():
 
 def test_no_clearance_language():
     html = render([comp("a"), comp("b", lookup_status={"vuln": "failed", "support": "failed"})])
-    assert not FORBIDDEN.search(body_without_sentence(html))
+    text = body_without_sentence(html).lower()
+    assert [w for w in FORBIDDEN if w in text] == []
 
 
 def test_failed_lookup_shown_as_lookup_failed():
@@ -99,13 +99,13 @@ def test_failed_lookup_shown_as_lookup_failed():
 
 def test_not_run_shown_as_not_run_never_none_found():
     html = render([comp("a", lookup_status={"vuln": "not_run", "support": "not_run"})])
-    assert "not run: NOT assessed" in html
+    assert "not run: this component is NOT fully assessed" in html
     assert "No known vulnerabilities" not in html
 
 
 def test_missing_vuln_status_key_counts_as_not_covered():
     html = render([comp("a", lookup_status={"support": "ok"})])
-    assert "1 components were NOT assessed for known vulnerabilities" in html
+    assert "1 component was NOT assessed for known vulnerabilities" in html
 
 
 def test_coverage_warning_lists_every_uncovered_component():
@@ -128,10 +128,11 @@ def test_coverage_warning_absent_when_all_ok():
     assert 'class="warn"' not in html
 
 
-def test_ok_without_vulns_says_none_found_in_sources_with_date():
+def test_ok_without_vulns_says_none_found_in_sources_without_per_component_date():
     html = render([comp("a")])
-    assert ("No known vulnerabilities found in the sources listed (OSV, CISA KEV), "
-            "looked up 2026-11-23") in html
+    assert ("No known vulnerabilities found in the sources listed (OSV, CISA KEV) when the "
+            "lookup ran. This draft does not record a per-component lookup date; "
+            "report generated 2026-11-23.") in html
 
 
 def test_vulnerability_row_shows_kev_and_rationale():
@@ -223,8 +224,10 @@ def test_csp_and_viewport_meta_present():
 
 
 def test_url_in_customer_data_is_text_not_anchor():
-    html = render([comp("a", name="https://evil.example/x")])
-    assert 'href="https' not in html and "<a href=\"http" not in html
+    html = render([comp("a", name="https://evil.example/x", version="1")])
+    hrefs = re.findall(r'<a href="([^"]*)"', html)
+    assert all(h.startswith("#c") for h in hrefs)
+    assert "https://evil.example/.../x" in html  # scrubbed text, never an href
 
 
 def test_html_escapes_component_names():
@@ -290,3 +293,112 @@ def test_large_document_fast_and_compact():
 def test_render_is_deterministic():
     comps = [comp("a", lookup_status={"vuln": "failed", "support": "ok"}), comp("b")]
     assert render(comps) == render(comps)
+
+
+def vuln(i="CVE-2024-1111", on=date(2026, 11, 20), kev=False):
+    return Vulnerability(id=i, source="osv", in_kev=kev, looked_up_on=on)
+
+
+DIFFERENT = "package identifier names a different version than the component"
+DROPPED = "some vulnerability identifiers were dropped as malformed"
+CLEAN = "No known vulnerabilities found"
+
+
+def test_ok_with_different_version_flag_is_partly_assessed_not_clean():
+    flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="differs")}
+    html = render([comp("a", name="Alpha", unknown_fields=flag), comp("b", name="Beta")])
+    assert "1 component was only partly assessed for known vulnerabilities" in html
+    assert f"partly assessed ({DIFFERENT})" in html
+    assert html.count(CLEAN) == 1  # only Beta
+
+
+def test_warning_counts_not_covered_and_partly_separately():
+    flag = {"vuln_ids_dropped": UnknownInfo(reason=Reason.unknown, justification="2 dropped")}
+    html = render([comp("a", lookup_status={"vuln": "failed"}), comp("b", unknown_fields=flag),
+                   comp("c", unknown_fields=flag)])
+    assert ("1 component was NOT assessed for known vulnerabilities and 2 components were "
+            "only partly assessed. Absence of vulnerability entries for them does not mean "
+            "none exist.") in html
+
+
+def test_ok_with_dropped_ids_is_partly_assessed_with_reason():
+    flag = {"vuln_ids_dropped": UnknownInfo(reason=Reason.unknown, justification="1 dropped")}
+    html = render([comp("a", unknown_fields=flag)])
+    assert f"partly assessed ({DROPPED})" in html
+    assert CLEAN not in html
+
+
+def test_partly_assessed_component_still_lists_found_vulnerabilities():
+    flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="differs")}
+    html = render([comp("a", unknown_fields=flag, vulnerabilities=[vuln("CVE-2024-7777")])])
+    assert "CVE-2024-7777" in html and "partly assessed" in html
+
+
+def test_patched_component_clean_sentence_is_qualified():
+    flag = {"upstream_match": UnknownInfo(reason=Reason.unknown)}
+    html = render([comp("a", unknown_fields=flag)])
+    assert ("(locally patched component: matching against upstream versions is "
+            "unreliable)") in html
+
+
+def test_failed_status_still_shows_found_vulnerabilities():
+    html = render([comp("a", lookup_status={"vuln": "failed", "support": "ok"},
+                        vulnerabilities=[vuln("CVE-2024-1111")])])
+    assert "CVE-2024-1111" in html
+    assert "lookup failed: this component is NOT fully assessed" in html
+    assert "the entries above may be incomplete" in html
+
+
+def test_identifiers_shown_verbatim():
+    ids = ["pkg:generic/c1@1.0", "pkg:npm/%40types/node@18.0.0?arch=amd64"]
+    html = render([comp("a", identifiers=ids)])
+    assert ", ".join(escape(i) for i in ids) in html
+
+
+def test_clean_line_does_not_borrow_date_from_failed_component():
+    ok = comp("ok", name="OkLib")
+    bad = comp("bad", lookup_status={"vuln": "failed", "support": "ok"},
+               vulnerabilities=[vuln(on=date(2026, 10, 5))])
+    html = render([ok, bad])
+    line = html[html.index(CLEAN):]
+    line = line[:line.index("</td>")]
+    assert "2026-10-05" not in line
+    assert "lookup date" in line and "2026-11-23" in line
+    post = html[html.index('id="postmarket"'):]
+    assert "2026-10-05" not in post
+
+
+def test_postmarket_sources_each_named_only_when_its_lookup_succeeded():
+    vuln_ok_support_failed = comp("a", lookup_status={"vuln": "ok", "support": "failed"})
+    html = render([vuln_ok_support_failed])
+    post = html[html.index('id="postmarket"'):html.index("</main>")]
+    assert "OSV, CISA KEV" in post and "endoflife.date" not in post
+    support_ok_only = comp("b", lookup_status={"vuln": "failed", "support": "ok"})
+    html = render([support_ok_only])
+    post = html[html.index('id="postmarket"'):html.index("</main>")]
+    assert "endoflife.date" in post and "OSV" not in post
+
+
+def test_not_run_shows_reason_from_flag():
+    flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="no purl or CPE")}
+    html = render([comp("a", lookup_status={"vuln": "not_run"}, unknown_fields=flag)])
+    assert "not run (no purl or CPE)" in html
+
+
+def test_long_unbroken_name_stays_identifiable():
+    html = render([comp("a", name="x" * 300)])
+    assert "x" * 199 + "\u2026" in html
+    assert "x" * 200 not in html
+
+
+def test_orphan_and_document_level_gaps_labelled():
+    g1 = Gap(component_id="ghost", field="f", kind="missing_version", message="m")
+    g2 = Gap(component_id=None, field="q1", kind="unanswered_question", message="m")
+    html = render([comp("a")], gaps=[g1, g2])
+    assert "ghost (component not in document)" in html
+    assert "(document level)" in html
+
+
+def test_support_level_next_to_failed_lookup_marked_from_input():
+    html = render([comp("a", lookup_status={"vuln": "ok", "support": "failed"})])
+    assert "actively maintained (from input)" in html

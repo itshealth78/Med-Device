@@ -29,12 +29,15 @@ th{background:#eee}
 <h2>1. Summary</h2>
 <p>{{ done.verified }} verified of {{ done.total }} components; {{ done.ai_unconfirmed }} AI-extracted, unconfirmed; {{ done.with_gaps }} with gaps; {{ done.gap_count }} open gaps{% if done.duplicate_ids %}; {{ done.duplicate_ids }} components share a duplicate id{% endif %}.</p>
 <p><strong>How to read this report.</strong> This report is a drafting aid. It lists what the software found, what it could not find, and where a person must supply or confirm information. The manufacturer owns risk acceptance and the submission, and must review every entry before using it.</p>
-{% if not_covered %}
-<div class="warn" role="alert">
-<p><strong>{{ not_covered|length }} components {{ vuln_warning }}</strong></p>
+{% if warning %}
+<div class="warn" role="note">
+<p><strong>{{ warning }}</strong></p>
 <ul>
 {% for r in not_covered %}
 <li><a href="#c{{ r.i }}">{{ r.name }}</a> {{ r.version }}: <span class="bad">{{ r.vuln_status }}</span></li>
+{% endfor %}
+{% for r in partly %}
+<li><a href="#c{{ r.i }}">{{ r.name }}</a> {{ r.version }}: <span class="bad">partly assessed ({{ r.partial|join("; ") }})</span></li>
 {% endfor %}
 </ul>
 </div>
@@ -52,7 +55,7 @@ th{background:#eee}
 <thead><tr><th scope="col">Component</th><th scope="col">Field</th><th scope="col">Reason</th><th scope="col">Detail</th><th scope="col" class="fill">Justification / action</th></tr></thead>
 <tbody>
 {% for x in g.entries %}
-<tr data-gap-key="{{ x.key }}"><td>{% if x.anchor %}<a href="#{{ x.anchor }}">{{ x.name }}</a> {{ x.version }}{% else %}(not tied to a component){% endif %}</td><td>{{ x.field }}</td><td>{{ x.reason }}</td><td>{{ x.message }}</td><td>{{ x.justification }}</td></tr>
+<tr data-gap-key="{{ x.key }}"><td>{% if x.anchor %}<a href="#{{ x.anchor }}">{{ x.name }}</a> {{ x.version }}{% elif x.doc_level %}(document level){% else %}{{ x.orphan }} (component not in document){% endif %}</td><td>{{ x.field }}</td><td>{{ x.reason }}</td><td>{{ x.message }}</td><td>{{ x.justification }}</td></tr>
 {% endfor %}
 </tbody>
 </table>
@@ -75,9 +78,9 @@ th{background:#eee}
 </section>
 <section id="vulnerabilities">
 <h2>4. Vulnerabilities</h2>
-{% if not_covered %}
+{% if warning %}
 <div class="warn">
-<p><strong>{{ not_covered|length }} components {{ vuln_warning }}</strong> They are marked "lookup failed" or "not run" below.</p>
+<p><strong>{{ warning }}</strong> They are marked "lookup failed", "not run" or "partly assessed" below.</p>
 </div>
 {% endif %}
 {% if not rows %}
@@ -87,14 +90,15 @@ th{background:#eee}
 <thead><tr><th scope="col">Component</th><th scope="col">Vulnerability</th><th scope="col">Source</th><th scope="col">Exploited</th><th scope="col">Looked up</th><th scope="col" class="fill">Rationale (customer to complete)</th></tr></thead>
 <tbody>
 {% for r in rows %}
-{% if r.vuln_status != "ok" %}
-<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5" class="bad">{{ r.vuln_status }}: NOT assessed for known vulnerabilities. This is not a clean result.</td></tr>
-{% elif not r.vulns %}
-<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5">No known vulnerabilities found in the sources listed ({{ vuln_sources }}), looked up {{ lookup_date }}.</td></tr>
-{% else %}
 {% for v in r.vulns %}
 <tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ v.id }}</td><td>{{ v.source }}</td><td>{% if v.kev %}Known exploited (CISA KEV){% else %}not listed{% endif %}</td><td>{{ v.date }}</td><td>{{ v.rationale }}</td></tr>
 {% endfor %}
+{% if r.vuln_status != "ok" %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5" class="bad">{{ r.vuln_status }}: this component is NOT fully assessed for known vulnerabilities{% if r.vulns %}; the entries above may be incomplete{% endif %}. This is not a clean result.</td></tr>
+{% elif r.partial %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5" class="bad">partly assessed ({{ r.partial|join("; ") }}): absence of entries does not mean none exist.</td></tr>
+{% elif not r.vulns %}
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5">No known vulnerabilities found in the sources listed ({{ vuln_sources }}) when the lookup ran. This draft does not record a per-component lookup date; report generated {{ created }}.{% if r.patched %} {{ patched_note }}{% endif %}</td></tr>
 {% endif %}
 {% endfor %}
 </tbody>
@@ -110,7 +114,7 @@ th{background:#eee}
 <thead><tr><th scope="col">Component</th><th scope="col">Support level</th><th scope="col">End of support</th><th scope="col">Status</th><th scope="col">Mitigation</th></tr></thead>
 <tbody>
 {% for r in rows %}
-<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ r.support_level }}</td><td>{{ r.eos or "unknown" }}</td><td>{{ r.support_status }}</td><td>{{ r.mitigation }}</td></tr>
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ r.support_level }}{% if r.support_from_input %} (from input){% endif %}</td><td>{{ r.eos or "unknown" }}</td><td>{{ r.support_status }}</td><td>{{ r.mitigation }}</td></tr>
 {% endfor %}
 </tbody>
 </table>
