@@ -55,7 +55,8 @@ def _clean(value: str | None) -> tuple[str | None, bool]:
     if value is None or not value.strip():
         return None, False
     text, altered = scrub(value, MAX_INPUT)
-    return text or None, altered
+    # scrub reduces an overlong value to just the ellipsis: that is no usable text
+    return (None if text in ("", "…") else text), altered
 
 
 def _has_content(answer: object) -> bool:
@@ -102,6 +103,8 @@ def _component(qid: str, answer: Answer) -> Component:
                 reason=Reason.unknown,
                 justification="contained credential-shaped text or exceeded the length limit; "
                               "value altered")
+    unknown["origin"] = UnknownInfo(
+        reason=Reason.unknown, justification="origin not asked in questionnaire")
     if answer.patched:
         unknown["upstream_match"] = UnknownInfo(
             reason=Reason.unknown, justification="locally patched; upstream match unreliable")
@@ -144,3 +147,12 @@ def local_patch_notes(answers: dict[str, Answer]) -> list[str]:
         return []
     text = safe_text(answer.name, MAX_INPUT)
     return [text] if text else []
+
+
+def local_patch_notes_altered(answers: dict[str, Answer]) -> bool:
+    """True when the local_patches note was altered by sanitizing (credential-shaped
+    text removed or length limit hit), so a caller can flag it."""
+    answer = _answers(answers).get(LOCAL_PATCHES)
+    if not isinstance(answer, Answer) or answer.skipped or not answer.name:
+        return False
+    return scrub(answer.name, MAX_INPUT)[1]

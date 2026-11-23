@@ -3,10 +3,12 @@ from fda_sbom.inputs.questionnaire import (
     Answer,
     answers_to_components,
     local_patch_notes,
+    local_patch_notes_altered,
     unanswered,
     unknown_question_ids,
 )
 from fda_sbom.model import Confidence, Reason
+from fda_sbom.normalize import merge
 
 
 def test_question_ids_and_prompts():
@@ -23,7 +25,7 @@ def test_answer_becomes_component():
     assert c.provenance[0].source == "questionnaire"
     assert c.provenance[0].detail == "rtos"
     assert c.provenance[0].confidence == Confidence.customer_entered
-    assert c.unknown_fields == {}
+    assert set(c.unknown_fields) == {"origin"}
 
 
 def test_skipped_question_listed_unanswered():
@@ -128,3 +130,50 @@ def test_local_patches_is_notes_not_component():
     assert answers_to_components(answers) == []
     assert local_patch_notes(answers) == ["Patched FreeRTOS heap_4 for DMA alignment"]
     assert "local_patches" not in unanswered(answers)
+
+
+def test_overlong_name_becomes_placeholder():
+    [c] = answers_to_components({"os": Answer(name="x" * 3000, version="1")})
+    assert c.name == "unnamed-questionnaire-os"
+    assert c.unknown_fields["name"].reason == Reason.unknown
+    assert "name_redacted" in c.unknown_fields
+
+
+def test_overlong_version_becomes_unknown():
+    [c] = answers_to_components({"os": Answer(name="Linux", version="9" * 3000)})
+    assert c.version == "unknown"
+    assert c.unknown_fields["version"].reason == Reason.unknown
+    assert "version_redacted" in c.unknown_fields
+
+
+def test_overlong_producer_becomes_none():
+    [c] = answers_to_components({"os": Answer(name="Linux", version="5", producer="v" * 3000)})
+    assert c.producer is None
+    assert c.unknown_fields["producer"].reason == Reason.unknown
+    assert "producer_redacted" in c.unknown_fields
+
+
+def test_overlong_names_of_different_questions_do_not_merge():
+    comps = answers_to_components({
+        "os": Answer(name="x" * 3000, version="1"),
+        "rtos": Answer(name="y" * 3000, version="1")})
+    assert {c.name for c in comps} == {"unnamed-questionnaire-os", "unnamed-questionnaire-rtos"}
+    merged, _ = merge(comps)
+    assert len(merged) == 2
+
+
+def test_origin_flagged_unknown_for_answer_and_placeholder():
+    comps = answers_to_components({
+        "os": Answer(name="Linux", version="5"), "rtos": Answer(version="1")})
+    assert len(comps) == 2
+    for c in comps:
+        assert c.unknown_fields["origin"].reason == Reason.unknown
+        assert c.unknown_fields["origin"].justification == "origin not asked in questionnaire"
+
+
+def test_local_patch_note_altered_flag():
+    plain = {"local_patches": Answer(name="Patched heap_4")}
+    long = {"local_patches": Answer(name="x" * 3000)}
+    assert local_patch_notes_altered(plain) is False
+    assert local_patch_notes_altered(long) is True
+    assert local_patch_notes(long) == ["…"]
