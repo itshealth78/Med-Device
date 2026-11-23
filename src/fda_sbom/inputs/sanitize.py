@@ -1,4 +1,5 @@
 import re
+from urllib.parse import quote, unquote
 
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _SCP = re.compile(r"^[^@/\s]+@([^:/\s]+):(.*)$")
@@ -33,3 +34,35 @@ def safe_text(value: str, limit: int = 200) -> str:
     printable = "".join(ch for ch in value if ch.isprintable() or ch.isspace())
     text = " ".join(_clean_token(t) for t in printable.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_URL_QUALIFIERS = ("repository_url", "download_url", "vcs_url")
+
+
+def is_url(value: str) -> bool:
+    return bool(_SCHEME.match(value.strip()))
+
+
+def safe_purl(identifier: str) -> str:
+    """A purl/CPE with credentials and fetch locations removed. Type, namespace,
+    name, version and benign qualifiers are kept verbatim; repository_url,
+    download_url and vcs_url qualifiers are dropped, any other qualifier value
+    that is a URL loses userinfo and query. An identifier whose own path is a
+    URL is not an identifier at all and comes back empty."""
+    value = identifier.strip()
+    if not value.lower().startswith("pkg:"):
+        return "" if is_url(value) else value  # CPEs carry no URLs
+    head, hash_sep, subpath = value.partition("#")
+    path, query_sep, query = head.partition("?")
+    if "://" in unquote(path):
+        return ""
+    kept = []
+    for part in query.split("&") if query_sep else []:
+        key, _, val = part.partition("=")
+        if key.lower() in _URL_QUALIFIERS:
+            continue
+        decoded = unquote(val)
+        if is_url(decoded) or "@" in decoded:
+            part = f"{key}={quote(safe_text(decoded), safe='')}"
+        kept.append(part)
+    return path + ("?" + "&".join(kept) if kept else "") + (hash_sep + subpath)

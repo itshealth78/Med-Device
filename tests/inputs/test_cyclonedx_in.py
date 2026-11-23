@@ -240,11 +240,82 @@ def test_non_list_dependencies_and_relationships_do_not_crash(tmp_path):
     assert [c.name for c in spdx] == ["a"]
 
 
-def test_cyclonedx_justifications_do_not_echo_source_text(tmp_path):
+def _assert_no_secrets(components):
+    dumped = "".join(c.model_dump_json() for c in components)
+    for secret in ("token", "pw", "user:"):
+        assert secret not in dumped
+
+
+def _one(tmp_path, component):
     path = tmp_path / "s.cdx.json"
-    path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
-        {"name": "https://user:pw@host.example/x?token=abc", "version": 1.0}, "nope"]}))
-    for comp in parse_sbom(path):
-        for info in comp.unknown_fields.values():
-            assert "pw" not in info.justification
-            assert "token" not in info.justification
+    path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [component]}))
+    return parse_sbom(path)
+
+
+def test_cyclonedx_url_name_becomes_placeholder_without_credentials(tmp_path):
+    comps = _one(tmp_path, {"name": "https://user:pw@host.example/x?token=abc", "version": "1"})
+    _assert_no_secrets(comps)
+    assert comps[0].name == "unnamed-s-cdx-0"
+    assert comps[0].unknown_fields["name"].justification == (
+        "name was a URL in the source and is not imported")
+
+
+def test_cyclonedx_name_embedding_credentials_is_sanitized(tmp_path):
+    comps = _one(tmp_path, {"name": "fetched from https://user:pw@host.example/x?token=abc"})
+    _assert_no_secrets(comps)
+    assert comps[0].name == "fetched from https://host.example/.../x"
+
+
+def test_cyclonedx_purl_repository_url_qualifier_dropped(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl":
+                            "pkg:maven/g/a@1?type=jar&repository_url=https://user:pw@h.example/r"})
+    _assert_no_secrets(comps)
+    assert comps[0].identifiers == ["pkg:maven/g/a@1?type=jar"]
+
+
+def test_cyclonedx_purl_benign_qualifier_preserved(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl": "pkg:maven/g/a@1?type=jar"})
+    assert comps[0].identifiers == ["pkg:maven/g/a@1?type=jar"]
+
+
+def test_cyclonedx_purl_other_qualifier_url_loses_credentials(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl":
+                            "pkg:generic/a@1?mirror=https://user:pw@h.example/p?token=abc"})
+    _assert_no_secrets(comps)
+
+
+def test_cyclonedx_credentialed_purl_placeholder_name_is_clean(tmp_path):
+    comps = _one(tmp_path, {"purl": "pkg:generic/a@1?vcs_url=git%2Bhttps://user:pw@h.example/a"})
+    _assert_no_secrets(comps)
+    assert comps[0].name == "pkg:generic/a@1"
+
+
+def test_cyclonedx_producer_with_credentialed_url_sanitized(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "supplier": {"name": "Acme https://user:pw@h.example/s?token=abc"}})
+    _assert_no_secrets(comps)
+    assert comps[0].producer == "Acme https://h.example/.../s"
+
+
+def test_cyclonedx_license_with_credentialed_url_sanitized(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "licenses": [
+        {"license": {"name": "Custom https://user:pw@h.example/l?token=abc"}}]})
+    _assert_no_secrets(comps)
+
+
+def test_cyclonedx_normal_component_unchanged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "@types/node", "version": "1.2.3", "purl": "pkg:npm/%40types/node@1.2.3",
+                           "supplier": {"name": "OpenSSL Project"},
+                           "licenses": [{"license": {"id": "Apache-2.0"}}]})
+    assert (c.name, c.version, c.producer, c.licenses) == (
+        "@types/node", "1.2.3", "OpenSSL Project", ["Apache-2.0"])
+    assert c.identifiers == ["pkg:npm/%40types/node@1.2.3"]
+
+
+def test_spdx_external_ref_purl_credentials_removed(tmp_path):
+    path = tmp_path / "s.spdx.json"
+    path.write_text(json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{
+        "name": "a", "externalRefs": [{"referenceType": "purl", "referenceLocator":
+            "pkg:generic/a@1?download_url=https://user:pw@h.example/a?token=abc"}]}]}))
+    comps = parse_sbom(path)
+    _assert_no_secrets(comps)
+    assert comps[0].identifiers == ["pkg:generic/a@1"]

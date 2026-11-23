@@ -5,6 +5,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.inputs.sanitize import is_url, safe_purl, safe_text
 from fda_sbom.model import Component, Confidence, Hash, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
 
@@ -38,6 +39,12 @@ def _str(value: object) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+def _text(value: object) -> str | None:
+    # free text from the source (supplier, license, version) may carry URLs with credentials
+    s = _str(value)
+    return safe_text(s) if s else None
+
+
 def _list(value: object) -> list:
     return value if isinstance(value, list) else []
 
@@ -49,7 +56,7 @@ def _dict(value: object) -> dict:
 def _version(value: object) -> str | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         value = str(value)  # a bool or any other type falls through to absent
-    version = _str(value)
+    version = _text(value)
     if version is not None and version.upper() in ("NOASSERTION", "NONE"):
         return None
     return version
@@ -61,13 +68,16 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
     version_s = _version(version)
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
+    justification = ("malformed entry in source" if malformed
+                     else "name not stated in the source SBOM")
+    if name_s is not None and is_url(name_s):
+        name_s, justification = None, "name was a URL in the source and is not imported"
+    elif name_s is not None and (
+            "://" in name_s or re.search(r"[^@\s/]+:[^@\s]*@|^[^@/\s]+@[^:/\s]+:", name_s)):
+        name_s = safe_text(name_s)  # credentials embedded in a longer name
     if name_s is None:
         name_s = placeholder
-        unknown["name"] = UnknownInfo(
-            reason=Reason.unknown,
-            justification=("malformed entry in source" if malformed
-                           else "name not stated in the source SBOM"),
-        )
+        unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=justification)
     if version_s is None:
         unknown["version"] = UnknownInfo(
             reason=Reason.unknown, justification="version not stated in the source SBOM"
@@ -128,7 +138,7 @@ def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> lis
 
 def _hash(algorithm: object, value: object) -> Hash | None:
     if isinstance(algorithm, str) and isinstance(value, str) and algorithm and value:
-        return Hash(algorithm=algorithm, value=value)
+        return Hash(algorithm=safe_text(algorithm), value=safe_text(value))
     return None
 
 
@@ -140,12 +150,13 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
         raw = entry or {}
         producer = None
         for key in ("supplier", "manufacturer"):
-            producer = _str(_dict(raw.get(key)).get("name"))
+            producer = _text(_dict(raw.get(key)).get("name"))
             if producer:
                 break
         if producer is None:
-            producer = _str(raw.get("publisher"))
-        identifiers = [i for i in (_str(raw.get("purl")), _str(raw.get("cpe"))) if i]
+            producer = _text(raw.get("publisher"))
+        identifiers = [i for i in (safe_purl(v) for v in (_str(raw.get("purl")), _str(raw.get("cpe")))
+                                   if v) if i]
         hashes = [
             h for h in (_hash(_dict(h).get("alg"), _dict(h).get("content"))
                         for h in _list(raw.get("hashes"))) if h
@@ -155,9 +166,9 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
             lic_entry = _dict(lic_entry)
             lic = lic_entry.get("license")
             value = (
-                _str(_dict(lic).get("id")) or _str(_dict(lic).get("name"))
+                _text(_dict(lic).get("id")) or _text(_dict(lic).get("name"))
                 if lic is not None
-                else _str(lic_entry.get("expression"))
+                else _text(lic_entry.get("expression"))
             )
             if value:
                 licenses.append(value)
@@ -181,7 +192,7 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
 
 
 def _spdx_supplier(value: object) -> str | None:
-    s = _str(value)
+    s = _text(value)
     if s is None or s.upper() == "NOASSERTION":
         return None
     for prefix in ("Organization:", "Person:"):
@@ -202,7 +213,7 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
         for ref in _list(raw.get("externalRefs")):
             ref = _dict(ref)
             if ref.get("referenceType") in ("purl", "cpe22Type", "cpe23Type"):
-                loc = _str(ref.get("referenceLocator"))
+                loc = safe_purl(_str(ref.get("referenceLocator")) or "")
                 if loc:
                     identifiers.append(loc)
         hashes = [
@@ -211,7 +222,7 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
         ]
         licenses = []
         for key in ("licenseConcluded", "licenseDeclared"):
-            lic = _str(raw.get(key))
+            lic = _text(raw.get(key))
             if lic and lic.upper() not in ("NOASSERTION", "NONE"):
                 licenses.append(lic)
                 break
