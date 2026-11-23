@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import os
 import re
@@ -29,6 +30,8 @@ BAD_KIND = "unknown input kind"
 LOCKED = "job is finalized"
 
 SCHEMA_VERSION = 1
+MAX_AGE_DAYS = 36_500
+DB_TIMEOUT = 30
 _ID = re.compile(r"[0-9a-f]{32}")
 _STORED_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 MAX_OWNER = 128
@@ -103,6 +106,12 @@ class UploadRecord:
     purged: bool = False
 
 
+@dataclass(frozen=True)
+class PurgeResult:
+    deleted: list[str]
+    failed: list[str]
+
+
 def _time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
@@ -138,22 +147,53 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
+def _unlock_dirs(root: Path) -> None:
+    """Give every real directory under root owner rwx so it can be listed and emptied.
+    Symlinks are never entered or changed."""
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        try:
+            if os.lstat(path).st_mode & 0o700 != 0o700:
+                os.chmod(path, 0o700)
+            with os.scandir(path) as entries:
+                stack.extend(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue  # the retry below reports it if it still blocks removal
+
+
 def _remove_tree(path: Path) -> None:
     """Delete a directory tree without following symlinks. A symlink in place of the
-    directory is unlinked, never entered."""
+    directory is unlinked, never entered. A permission failure (a directory left with an
+    odd mode) is fixed with chmod and retried once, so no customer data is left behind."""
     try:
         if path.is_symlink():
             path.unlink()
         elif path.exists():
-            shutil.rmtree(path)
+            try:
+                shutil.rmtree(path)
+            except PermissionError:
+                _unlock_dirs(path)
+                shutil.rmtree(path)
     except OSError:
         raise JobError(STORAGE) from None
+
+
+def _guarded(method):
+    """A lock timeout or other database failure becomes JobError(STORAGE), constant text."""
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except sqlite3.OperationalError:
+            raise JobError(STORAGE) from None
+    return wrapper
 
 
 def _basename(filename: str) -> str:
     """Last path component (either separator) without control/format characters (NUL, bidi
     overrides), leading dots/spaces, or runs of whitespace. "" when nothing usable is left."""
-    last = re.split(r"[/\\]", filename)[-1]
+    last = filename[max(filename.rfind("/"), filename.rfind("\\")) + 1:][:MAX_FILENAME_SCAN]
     kept = "".join(ch for ch in last if unicodedata.category(ch)[0] != "C" or ch in "\t\n\r ")
     return " ".join(kept.split()).lstrip(". ").rstrip(". ")
 
@@ -171,6 +211,7 @@ class JobStore:
                  max_upload_bytes: int = 100 * 1024 * 1024, max_job_bytes: int = 500 * 1024 * 1024,
                  max_uploads_per_job: int = 200):
         self._now = now
+        self._timeout = DB_TIMEOUT
         self._max_upload = max_upload_bytes
         self._max_job = max_job_bytes
         self._max_uploads = max_uploads_per_job
@@ -193,7 +234,7 @@ class JobStore:
         """One connection per call (thread safe). write=True holds the write lock for the
         whole block, so check-then-act sequences (caps, locked state, file writes) are
         serialized, and commits at the end or rolls back on any exception."""
-        conn = sqlite3.connect(self._db, timeout=30, isolation_level=None)
+        conn = sqlite3.connect(self._db, timeout=self._timeout, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
@@ -251,6 +292,7 @@ class JobStore:
 
     # ---------------------------------------------------------------- jobs
 
+    @_guarded
     def create_job(self, owner_id: str, device_name: str, build_version: str) -> str:
         if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > MAX_OWNER:
             raise ValueError("invalid owner id")
@@ -277,11 +319,13 @@ class JobStore:
         t = self._now()
         return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
 
+    @_guarded
     def get_job(self, job_id: str, owner_id: str) -> JobRecord:
         _check_id(job_id)
         with self._conn() as conn:
             return _job(self._owned(conn, job_id, owner_id))
 
+    @_guarded
     def set_keep_source(self, job_id: str, owner_id: str, keep: bool) -> None:
         _check_id(job_id)
         with self._conn(write=True) as conn:
@@ -290,6 +334,7 @@ class JobStore:
 
     # ------------------------------------------------------------- uploads
 
+    @_guarded
     def add_upload(self, job_id: str, owner_id: str, filename: str, data: bytes,
                    kind: InputKind) -> UploadRecord:
         _check_id(job_id)
@@ -314,7 +359,7 @@ class JobStore:
                     raise UploadRejected(JOB_FULL)
                 uploads = self._sub_dir(job_id, "uploads")
                 if uploads is None:
-                    raise UploadRejected(STORAGE)
+                    raise JobError(STORAGE)
                 display = safe_text(base, MAX_INPUT)
                 if len(display) > MAX_DISPLAY:
                     display = display[:MAX_DISPLAY - 1] + "…"
@@ -355,11 +400,12 @@ class JobStore:
 
     @staticmethod
     def _filename(filename: object) -> str:
-        base = _basename(filename[:MAX_FILENAME_SCAN]) if isinstance(filename, str) else ""
+        base = _basename(filename) if isinstance(filename, str) else ""
         if not base:
             raise UploadRejected(BAD_NAME)
         return base
 
+    @_guarded
     def list_uploads(self, job_id: str, owner_id: str) -> list[UploadRecord]:
         _check_id(job_id)
         with self._conn() as conn:
@@ -367,6 +413,7 @@ class JobStore:
             rows = conn.execute("SELECT * FROM uploads WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
         return [_upload(r) for r in rows]
 
+    @_guarded
     def upload_path(self, job_id: str, owner_id: str, upload_id: int) -> Path:
         _check_id(job_id)
         with self._conn() as conn:
@@ -390,17 +437,19 @@ class JobStore:
 
     # ----------------------------------------------------- purge and delete
 
+    @_guarded
     def purge_source_archives(self, job_id: str, owner_id: str) -> None:
         _check_id(job_id)
         try:
             with self._conn(write=True) as conn:
                 self._owned(conn, job_id, owner_id)
                 uploads = self._sub_dir(job_id, "uploads")
+                if uploads is None:  # never mark rows purged while their files may remain
+                    raise JobError(STORAGE)
                 rows = conn.execute("SELECT id, stored_name FROM uploads WHERE job_id = ? AND kind = ?"
                                     " AND purged = 0", (job_id, InputKind.source_archive.value)).fetchall()
                 for row in rows:
-                    if uploads is not None:
-                        (uploads / row["stored_name"]).unlink(missing_ok=True)
+                    (uploads / row["stored_name"]).unlink(missing_ok=True)
                     conn.execute("UPDATE uploads SET purged = 1 WHERE id = ?", (row["id"],))
                 work = self._job_dir(job_id) / "work"
                 _remove_tree(work)
@@ -408,9 +457,12 @@ class JobStore:
         except OSError:
             raise JobError(STORAGE) from None
 
+    @_guarded
     def delete_job(self, job_id: str, owner_id: str) -> None:
         """Idempotent. A job that is gone, or is not this owner's, is a no-op: the caller
-        learns nothing about other owners' jobs."""
+        learns nothing about other owners' jobs. Files go first and rows only after the
+        tree is gone: if removal fails, JobError is raised and the rows stay, so data and
+        its index remain consistent and the delete can be retried."""
         _check_id(job_id)
         with self._conn(write=True) as conn:
             try:
@@ -418,24 +470,39 @@ class JobStore:
             except JobNotFound:
                 return
             self._remove(conn, job_id)
+        self._checkpoint()
 
     def _remove(self, conn: sqlite3.Connection, job_id: str) -> None:
-        # files first: if this fails the rows remain and the delete can be retried
         _remove_tree(self._job_dir(job_id))
         conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def purge_expired(self, max_age_days: int) -> list[str]:
+    def _checkpoint(self) -> None:
+        """Fold the write-ahead log into the database and truncate it, so deleted names do
+        not linger in jobs.sqlite3-wal."""
+        with self._conn() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+    @_guarded
+    def purge_expired(self, max_age_days: int) -> PurgeResult:
         """Delete every job whose age is at least max_age_days (the boundary is inclusive),
-        finalized or not. Returns the deleted ids."""
-        if not isinstance(max_age_days, int) or max_age_days < 1:
-            raise ValueError("max_age_days must be at least 1")
+        finalized or not. One job that cannot be removed does not stop the others: it is
+        listed in `failed`, its rows are kept, and a later run retries it."""
+        if (not isinstance(max_age_days, int) or isinstance(max_age_days, bool)
+                or not 1 <= max_age_days <= MAX_AGE_DAYS):
+            raise ValueError(f"max_age_days must be an integer from 1 to {MAX_AGE_DAYS}")
         cutoff = datetime.fromisoformat(self._stamp()) - timedelta(days=max_age_days)
         with self._conn() as conn:
             rows = conn.execute("SELECT id, created FROM jobs ORDER BY created, id").fetchall()
-        deleted = []
+        deleted: list[str] = []
+        failed: list[str] = []
         for row in rows:
-            if _time(row["created"]) <= cutoff:
+            if _time(row["created"]) > cutoff:
+                continue
+            try:
                 with self._conn(write=True) as conn:
                     self._remove(conn, row["id"])
                 deleted.append(row["id"])
-        return deleted
+            except (JobError, sqlite3.OperationalError):
+                failed.append(row["id"])
+        self._checkpoint()
+        return PurgeResult(deleted, failed)

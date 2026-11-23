@@ -1,5 +1,7 @@
+import dataclasses
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import threading
@@ -8,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fda_sbom.jobs import InputKind, JobLocked, JobNotFound, JobStore, UploadRejected
+from fda_sbom.jobs import InputKind, JobError, JobLocked, JobNotFound, JobStore, PurgeResult, UploadRejected
 from fda_sbom.jobs import store as store_module
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -127,7 +129,7 @@ def test_create_job_leaves_nothing_when_directory_setup_fails(store, monkeypatch
         raise OSError("disk full: /secret/path")
 
     monkeypatch.setattr(JobStore, "_make_job_dirs", boom)
-    with pytest.raises(Exception) as err:
+    with pytest.raises(JobError) as err:
         store.create_job("alice", "d", "1")
     assert "secret" not in str(err.value)
     assert [p.name for p in store._root.iterdir() if p.is_dir()] == []
@@ -284,8 +286,9 @@ def test_database_failure_after_the_file_write_removes_the_file(store, job, monk
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(JobStore, "_finish_upload", boom)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(JobError) as err:
         store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert str(err.value) == "job storage error"
     assert list((_job_dir(store, job) / "uploads").iterdir()) == []
     monkeypatch.undo()
     assert store.list_uploads(job, "alice") == []
@@ -296,7 +299,7 @@ def test_failed_file_write_leaves_no_row(store, job, monkeypatch):
         raise OSError("no space left on /secret/path")
 
     monkeypatch.setattr(store_module, "_write_all", boom)
-    with pytest.raises(Exception) as err:
+    with pytest.raises(JobError) as err:
         store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
     assert "secret" not in str(err.value)
     assert list((_job_dir(store, job) / "uploads").iterdir()) == []
@@ -306,7 +309,7 @@ def test_failed_file_write_leaves_no_row(store, job, monkeypatch):
 def test_preexisting_file_is_never_overwritten_or_removed(store, job):
     victim = _job_dir(store, job) / "uploads" / "0001-a.txt"
     victim.write_bytes(b"precious")
-    with pytest.raises(Exception):
+    with pytest.raises(JobError):
         store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
     assert victim.read_bytes() == b"precious"
     assert store.list_uploads(job, "alice") == []
@@ -318,8 +321,9 @@ def test_symlinked_uploads_dir_is_refused(store, job, tmp_path):
     uploads = _job_dir(store, job) / "uploads"
     uploads.rmdir()
     uploads.symlink_to(outside)
-    with pytest.raises(UploadRejected):
+    with pytest.raises(JobError) as err:
         store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert type(err.value) is JobError  # a storage fault, not a rejected upload
     assert list(outside.iterdir()) == []
     assert store.list_uploads(job, "alice") == []
 
@@ -492,7 +496,7 @@ def test_delete_job_failure_keeps_the_rows_so_it_can_be_retried(store, job, monk
         raise OSError("busy: /secret/path")
 
     monkeypatch.setattr(store_module.shutil, "rmtree", boom)
-    with pytest.raises(Exception) as err:
+    with pytest.raises(JobError) as err:
         store.delete_job(job, "alice")
     assert "secret" not in str(err.value)
     monkeypatch.undo()
@@ -501,11 +505,24 @@ def test_delete_job_failure_keeps_the_rows_so_it_can_be_retried(store, job, monk
     assert not _job_dir(store, job).exists()
 
 
-def test_deleted_data_does_not_linger_in_the_database_file(store):
+def test_deleted_data_does_not_linger_in_the_database_or_wal_file(store):
     job_id = store.create_job("alice", "Distinctive-Device-Name", "1")
+    other = sqlite3.connect(store._root / "jobs.sqlite3")  # a second open connection keeps the WAL alive
+    other.execute("SELECT COUNT(*) FROM jobs").fetchall()
     assert b"Distinctive-Device-Name" in _db_text(store._root)
     store.delete_job(job_id, "alice")
     assert b"Distinctive-Device-Name" not in _db_text(store._root)
+    other.close()
+
+
+def test_purge_expired_also_scrubs_the_wal(store, clock):
+    store.create_job("alice", "Distinctive-Expired-Name", "1")
+    other = sqlite3.connect(store._root / "jobs.sqlite3")
+    other.execute("SELECT COUNT(*) FROM jobs").fetchall()
+    clock.t = T0 + timedelta(days=3)
+    store.purge_expired(1)
+    assert b"Distinctive-Expired-Name" not in _db_text(store._root)
+    other.close()
 
 
 def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
@@ -514,7 +531,7 @@ def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
     clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
     young = store.create_job("alice", "young", "1")
     clock.t = T0 + timedelta(days=7)
-    assert store.purge_expired(7) == [old]
+    assert store.purge_expired(7).deleted == [old]
     assert not _job_dir(store, old).exists()
     assert store.get_job(young, "alice").id == young
 
@@ -522,7 +539,7 @@ def test_purge_expired_boundary_exactly_max_age_is_deleted(store, clock):
 def test_purge_expired_one_second_short_of_the_limit_is_kept(store, clock):
     job_id = store.create_job("alice", "d", "1")
     clock.t = T0 + timedelta(days=7) - timedelta(seconds=1)
-    assert store.purge_expired(7) == []
+    assert store.purge_expired(7).deleted == []
     assert store.get_job(job_id, "alice").id == job_id
 
 
@@ -534,13 +551,13 @@ def test_purge_expired_also_deletes_finalized_jobs(store, clock):
     conn.commit()
     conn.close()
     clock.t = T0 + timedelta(days=30)
-    assert store.purge_expired(30) == [job_id]
+    assert store.purge_expired(30).deleted == [job_id]
     assert not _job_dir(store, job_id).exists()
 
 
-@pytest.mark.parametrize("days", [0, -1])
-def test_purge_expired_requires_at_least_one_day(store, days):
-    with pytest.raises(ValueError, match="max_age_days must be at least 1"):
+@pytest.mark.parametrize("days", [0, -1, True, 10**9, 36_501, 1.5])
+def test_purge_expired_requires_an_integer_day_count_in_range(store, days):
+    with pytest.raises(ValueError, match="max_age_days must be an integer from 1 to 36500"):
         store.purge_expired(days)
 
 
@@ -569,3 +586,109 @@ def test_permissions_hold_under_a_permissive_umask(tmp_path):
     assert stat.S_IMODE((jdir / "uploads").stat().st_mode) == 0o700
     assert stat.S_IMODE((jdir / "uploads" / rec.stored_name).stat().st_mode) == 0o600
     assert stat.S_IMODE((s._root / "jobs.sqlite3").stat().st_mode) == 0o600
+
+
+# ------------------------------------------- failed removal, retention, hardening
+
+def _make_blocked(store, job_id, mode):
+    blocked = _job_dir(store, job_id) / "work" / "blocked"
+    blocked.mkdir()
+    (blocked / "f.txt").write_text("customer data")
+    blocked.chmod(mode)
+    return blocked
+
+
+def test_delete_job_fixes_an_odd_mode_directory_and_removes_it(store, job):
+    _make_blocked(store, job, 0o500)
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+
+
+def test_delete_job_fixes_an_unreadable_directory_and_removes_it(store, job):
+    _make_blocked(store, job, 0o000)
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+    with pytest.raises(JobNotFound):
+        store.get_job(job, "alice")
+
+
+def test_persistent_removal_failure_keeps_rows_and_raises_job_error(store, job, monkeypatch):
+    store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+
+    def deny(path, *a, **k):
+        raise PermissionError("denied: /secret/path")
+
+    monkeypatch.setattr(store_module.shutil, "rmtree", deny)
+    with pytest.raises(JobError) as err:
+        store.delete_job(job, "alice")
+    assert str(err.value) == "job storage error"
+    monkeypatch.undo()
+    assert store.get_job(job, "alice").id == job
+    assert len(store.list_uploads(job, "alice")) == 1
+    store.delete_job(job, "alice")  # a later retry succeeds
+    assert not _job_dir(store, job).exists()
+
+
+def test_purge_expired_continues_past_a_job_that_cannot_be_removed(store, clock, monkeypatch):
+    stuck = store.create_job("alice", "stuck", "1")
+    clock.t = T0 + timedelta(hours=1)
+    younger = store.create_job("bob", "younger", "1")
+    clock.t = T0 + timedelta(days=9)
+    real = shutil.rmtree
+
+    def selective(path, *a, **k):
+        if stuck in str(path):
+            raise PermissionError("denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(store_module.shutil, "rmtree", selective)
+    result = store.purge_expired(7)
+    assert result.deleted == [younger]
+    assert result.failed == [stuck]
+    assert not _job_dir(store, younger).exists()
+    assert store.get_job(stuck, "alice").id == stuck  # rows kept with the files
+    monkeypatch.undo()
+    assert store.purge_expired(7) == PurgeResult(deleted=[stuck], failed=[])
+
+
+def test_purge_expired_result_is_a_frozen_dataclass(store):
+    result = store.purge_expired(1)
+    assert (result.deleted, result.failed) == ([], [])
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.deleted = ["x"]
+
+
+def test_long_path_keeps_its_real_basename(store, job):
+    rec = store.add_upload(job, "alice", "d/" * 800 + "real.txt", b"x", InputKind.document)
+    assert rec.display_name == "real.txt"
+    assert rec.stored_name == f"{rec.id:04d}-real.txt"
+
+
+def test_long_backslash_path_keeps_its_real_basename(store, job):
+    rec = store.add_upload(job, "alice", "d\\" * 800 + "real.txt", b"x", InputKind.document)
+    assert rec.display_name == "real.txt"
+
+
+def test_purge_source_archives_refuses_when_uploads_is_not_the_real_directory(store, job, tmp_path):
+    rec = store.add_upload(job, "alice", "src.zip", b"z", InputKind.source_archive)
+    uploads = _job_dir(store, job) / "uploads"
+    moved = tmp_path / "moved"
+    uploads.rename(moved)
+    uploads.symlink_to(moved)
+    with pytest.raises(JobError):
+        store.purge_source_archives(job, "alice")
+    assert (moved / rec.stored_name).exists()
+    assert [u.purged for u in store.list_uploads(job, "alice")] == [False]
+
+
+def test_database_lock_timeout_becomes_a_constant_job_error(store, job):
+    store._timeout = 0.05
+    blocker = sqlite3.connect(store._root / "jobs.sqlite3", isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(JobError) as err:
+            store.set_keep_source(job, "alice", True)
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert str(err.value) == "job storage error"

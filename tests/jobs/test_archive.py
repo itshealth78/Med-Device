@@ -390,3 +390,103 @@ def test_destination_with_a_missing_parent_is_refused(tmp_path):
     with pytest.raises(UnsafeArchive, match="archive destination rejected"):
         extract_archive(archive, tmp_path / "missing" / "dest")
     assert not (tmp_path / "missing").exists()
+
+
+# ------------------------------------------- hostile tar headers, default limits
+
+def _tar_header(name: bytes, typeflag: bytes, size: int) -> bytes:
+    block = bytearray(512)
+    block[0:len(name)] = name
+    block[100:108] = b"0000644\0"
+    block[124:136] = b"%011o\0" % size
+    block[136:148] = b"00000000000\0"
+    block[156:157] = typeflag
+    block[257:263] = b"ustar\0"
+    block[263:265] = b"00"
+    block[148:156] = b"        "
+    block[148:156] = b"%06o\0 " % sum(block)
+    return bytes(block)
+
+
+def _write_tgz(path: Path, chunks) -> Path:
+    with gzip.GzipFile(path, "wb", compresslevel=1) as out:
+        for chunk in chunks:
+            out.write(chunk)
+    return path
+
+
+def _zeros(total: int):
+    block = b"\0" * (1024 * 1024)
+    for _ in range(total // len(block)):
+        yield block
+
+
+def _bounded(archive: Path, dest: Path):
+    """Extract with default limits; return (error or None, seconds, peak traced bytes)."""
+    import time
+    import tracemalloc
+    tracemalloc.start()
+    started = time.perf_counter()
+    error = None
+    try:
+        extract_archive(archive, dest)
+    except UnsafeArchive as e:
+        error = e
+    elapsed = time.perf_counter() - started
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    return error, elapsed, peak
+
+
+@pytest.mark.parametrize("kind, mib", [(b"x", 510), (b"L", 400)])
+def test_huge_pax_or_gnu_longname_header_is_rejected_fast_with_flat_memory(tmp_path, area, kind, mib):
+    size = mib * 1024 * 1024
+    archive = _write_tgz(tmp_path / "a.tgz", [_tar_header(b"pax" if kind == b"x" else b"././@LongLink", kind, size),
+                                              *_zeros(size)])
+    assert archive.stat().st_size < 5_000_000  # a small archive that would expand to hundreds of MB
+    error, elapsed, peak = _bounded(archive, area / "dest")
+    assert str(error) == "archive limit exceeded"
+    assert elapsed < 5
+    assert peak < 200 * 1024 * 1024
+    assert not (area / "dest").exists()
+
+
+def test_a_million_dot_entries_are_counted_against_max_files(tmp_path, area):
+    block = _tar_header(b"./", b"5", 0)
+    archive = _write_tgz(tmp_path / "a.tgz", (block * 1000 for _ in range(1000)))
+    error, elapsed, peak = _bounded(archive, area / "dest")
+    assert str(error) == "archive limit exceeded"
+    assert elapsed < 5
+    assert peak < 200 * 1024 * 1024
+    assert not (area / "dest").exists()
+
+
+def test_repeated_dot_entry_counts_like_any_other_entry(tmp_path, area):
+    reject(tmp_path, area, "tar", [("dir", "./")] * 4, max_files=3)
+    assert len(extract(tmp_path, area, "tar", [("dir", "./")] * 3 + [], max_files=3)) == 0
+
+
+def test_small_pax_header_still_extracts(tmp_path, area):
+    path = tmp_path / "a.tgz"
+    with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo("a.txt")
+        info.size = 1
+        info.pax_headers = {"comment": "x" * 1000}
+        tf.addfile(info, io.BytesIO(b"x"))
+    assert extract_archive(path, area / "dest") == [Path("a.txt")]
+
+
+def test_gnu_long_member_name_still_extracts(tmp_path, area):
+    name = "d/" + "n" * 200 + ".txt"
+    path = tmp_path / "a.tgz"
+    with tarfile.open(path, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+        info = tarfile.TarInfo(name)
+        info.size = 1
+        tf.addfile(info, io.BytesIO(b"x"))
+    assert extract_archive(path, area / "dest") == [Path(name)]
+
+
+def test_directory_as_archive_path_is_refused(tmp_path, area):
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(tmp_path, area / "dest")
+    assert not (area / "dest").exists()
