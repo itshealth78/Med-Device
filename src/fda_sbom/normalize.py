@@ -19,8 +19,8 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower()) or text.strip().lower() or text
 
 
-def _parse_identifier(value: str) -> tuple[str, str | None] | None:
-    """(key, version) from a purl or CPE string, None if value is neither."""
+def _parse_identifier(value: str) -> tuple[str, str | None, str] | None:
+    """(key, version, display name) from a purl or CPE string, None if value is neither."""
     v = value.strip()
     low = v.lower()
     if low.startswith("pkg:"):
@@ -33,7 +33,7 @@ def _parse_identifier(value: str) -> tuple[str, str | None] | None:
         if not segments:
             return None
         key = "/".join(_squash(s) for s in segments)  # namespace stays in the key
-        return key, unquote(version) or None
+        return key, unquote(version) or None, segments[-1]
     if low.startswith("cpe:2.3:"):
         parts = v.split(":")
         product = parts[4] if len(parts) > 4 else ""
@@ -46,7 +46,7 @@ def _parse_identifier(value: str) -> tuple[str, str | None] | None:
         return None
     if not product:
         return None
-    return _squash(product), (version if version not in ("", "*", "-") else None)
+    return _squash(product), (version if version not in ("", "*", "-") else None), product
 
 
 def identity_key(name: str, producer: str | None, identifiers: list[str]) -> str:
@@ -93,7 +93,7 @@ def _merge_group(key: str, group: list[Component]) -> tuple[Component, Conflict 
     out.id = key
     # display name: first non-purl name, else the name parsed out of the purl
     plain = [c.name for c in group if _parse_identifier(c.name) is None]
-    out.name = plain[0] if plain else unquote(first.name.split("@")[0].rsplit("/", 1)[-1])
+    out.name = plain[0] if plain else _parse_identifier(first.name)[2]  # type: ignore[index]
 
     for c in group[1:]:
         if out.producer is None and c.producer is not None:

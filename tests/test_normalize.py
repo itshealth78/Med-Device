@@ -130,3 +130,19 @@ def test_empty_key_falls_back_to_raw_name():
     assert len(merged) == 4
     assert all(m.id for m in merged)
     assert identity_key("日本語", None, []) != identity_key("中文", None, [])
+
+
+def test_display_name_from_scoped_purl():
+    merged, _ = merge([comp("pkg:npm/@types/node@1.0.0")])
+    assert merged[0].name == "node"
+
+
+def test_display_name_from_qualifier_purl():
+    merged, _ = merge([comp("pkg:maven/a/core?type=jar")])
+    assert merged[0].name == "core"
+
+
+def test_display_name_from_cpe_name():
+    merged, _ = merge([comp("cpe:2.3:a:openssl:openssl:1.1.1k:*:*:*:*:*:*:*")])
+    assert merged[0].name == "openssl"
+    assert merged[0].version == "1.1.1k"
