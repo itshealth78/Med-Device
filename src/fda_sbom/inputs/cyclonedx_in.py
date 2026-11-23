@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -12,7 +13,9 @@ SOURCE = "existing_sbom"
 
 def parse_sbom(path: Path) -> list[Component]:
     """Parse a CycloneDX or SPDX JSON file. The file is untrusted: it is only
-    read as data, and any malformed content raises UnsupportedFormat."""
+    read as data. Only a file that is not a recognizable SBOM raises
+    UnsupportedFormat; a malformed item inside an SBOM becomes a flagged
+    placeholder or an absent field, never a whole-file rejection."""
     path = Path(path)
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -31,30 +34,21 @@ def parse_sbom(path: Path) -> list[Component]:
 
 
 def _str(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise TypeError("expected string")
-    return value.strip() or None
+    # wrong-shaped values are treated as absent
+    return value.strip() or None if isinstance(value, str) else None
 
 
 def _list(value: object) -> list:
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise TypeError("expected list")
-    return value
+    return value if isinstance(value, list) else []
 
 
 def _dict(value: object) -> dict:
-    if not isinstance(value, dict):
-        raise TypeError("expected object")
-    return value
+    return value if isinstance(value, dict) else {}
 
 
 def _version(value: object) -> str | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        value = str(value)
+        value = str(value)  # a bool or any other type falls through to absent
     version = _str(value)
     if version is not None and version.upper() in ("NOASSERTION", "NONE"):
         return None
@@ -63,14 +57,16 @@ def _version(value: object) -> str | None:
 
 def _build(name: object, version: object, producer: str | None, identifiers: list[str],
            hashes: list[Hash], licenses: list[str], detail: str,
-           fallback_name: str) -> Component:
+           placeholder: str, malformed: bool = False) -> Component:
     version_s = _version(version)
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
     if name_s is None:
-        name_s = fallback_name
+        name_s = placeholder
         unknown["name"] = UnknownInfo(
-            reason=Reason.unknown, justification="name not stated in the source SBOM"
+            reason=Reason.unknown,
+            justification=("malformed entry in source" if malformed
+                           else "name not stated in the source SBOM"),
         )
     if version_s is None:
         unknown["version"] = UnknownInfo(
@@ -92,6 +88,15 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
     )
 
 
+def _placeholder(identifiers: list[str], detail: str, index: int) -> str:
+    # a purl/CPE dedupes properly through identity_key; otherwise the file stem
+    # keeps nameless components from different files from merging into one
+    if identifiers:
+        return identifiers[0]
+    stem = re.sub(r"[^a-z0-9]+", "-", Path(detail).stem.lower()).strip("-")
+    return f"unnamed-{stem}-{index}"
+
+
 def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
@@ -99,14 +104,17 @@ def _dedupe(items: list[str]) -> list[str]:
 MAX_DEPTH = 20
 
 
-def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> list[dict]:
+def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> list[dict | None]:
     """Components in document order with nested components following their parent.
     Depth is bounded and each object is visited once, so hostile nesting cannot
-    hang or exhaust the stack; anything deeper than MAX_DEPTH is not imported."""
+    hang or exhaust the stack; anything deeper than MAX_DEPTH is not imported.
+    A non-object entry is returned as None (malformed)."""
     seen = set() if seen is None else seen
-    out: list[dict] = []
+    out: list[dict | None] = []
     for raw in _list(items):
-        raw = _dict(raw)
+        if not isinstance(raw, dict):
+            out.append(None)
+            continue
         if id(raw) in seen:
             continue
         seen.add(id(raw))
@@ -126,13 +134,13 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     ref_to_id: dict[str, str] = {}
     by_ref: dict[str, Component] = {}
-    for index, raw in enumerate(_flatten(doc.get("components"))):
+    for index, entry in enumerate(_flatten(doc.get("components"))):
+        raw = entry or {}
         producer = None
         for key in ("supplier", "manufacturer"):
-            if raw.get(key) is not None:
-                producer = _str(_dict(raw[key]).get("name"))
-                if producer:
-                    break
+            producer = _str(_dict(raw.get(key)).get("name"))
+            if producer:
+                break
         if producer is None:
             producer = _str(raw.get("publisher"))
         identifiers = [i for i in (_str(raw.get("purl")), _str(raw.get("cpe"))) if i]
@@ -153,7 +161,7 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
                 licenses.append(value)
         comp = _build(raw.get("name"), raw.get("version"), producer, identifiers,
                       hashes, _dedupe(licenses), detail,
-                      _str(raw.get("bom-ref")) or (identifiers[0] if identifiers else f"unnamed-{index}"))
+                      _placeholder(identifiers, detail, index), entry is None)
         ref = _str(raw.get("bom-ref"))
         if ref:
             ref_to_id[ref] = identity_key(comp.name, comp.producer, comp.identifiers)
@@ -183,8 +191,8 @@ def _spdx_supplier(value: object) -> str | None:
 def _parse_spdx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     spdx_to: dict[str, tuple[Component, str]] = {}
-    for index, raw in enumerate(_list(doc.get("packages"))):
-        raw = _dict(raw)
+    for index, entry in enumerate(_list(doc.get("packages"))):
+        raw = _dict(entry)
         identifiers = []
         for ref in _list(raw.get("externalRefs")):
             ref = _dict(ref)
@@ -204,7 +212,7 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
                 break
         comp = _build(raw.get("name"), raw.get("versionInfo"), _spdx_supplier(raw.get("supplier")),
                       _dedupe(identifiers), hashes, licenses, detail,
-                      _str(raw.get("SPDXID")) or (identifiers[0] if identifiers else f"unnamed-{index}"))
+                      _placeholder(identifiers, detail, index), not isinstance(entry, dict))
         comps.append(comp)
         spdx_id = _str(raw.get("SPDXID"))
         if spdx_id:

@@ -6,7 +6,7 @@ import pytest
 from fda_sbom.inputs.cyclonedx_in import parse_sbom
 from fda_sbom.inputs.errors import UnsupportedFormat
 from fda_sbom.model import Confidence, Reason
-from fda_sbom.normalize import identity_key
+from fda_sbom.normalize import identity_key, merge
 
 FIXTURES = Path(__file__).parent.parent / "fixtures"
 
@@ -82,9 +82,8 @@ def test_malformed_json_raises_not_crashes(tmp_path):
 
 @pytest.mark.parametrize("body", [
     "[]",
-    '{"bomFormat": "CycloneDX", "components": "nope"}',
-    '{"bomFormat": "CycloneDX", "components": [42]}',
-    '{"spdxVersion": "SPDX-2.3", "packages": [{"name": 5}]}',
+    '{"components": [{"name": "x"}]}',
+    '"just a string"',
 ])
 def test_hostile_shapes_raise_unsupported(tmp_path, body):
     p = tmp_path / "x.json"
@@ -126,7 +125,7 @@ def test_deep_nesting_is_depth_limited_not_a_crash(tmp_path):
     for i in range(60):
         node = {"name": f"n{i}", "version": "1", "components": [node]}
     comps = parse_sbom(_write(tmp_path, _cdx([node])))
-    assert 1 < len(comps) < 61
+    assert len(comps) == 21  # root plus MAX_DEPTH levels of nesting
 
 
 def test_cyclic_dependency_graph_does_not_hang(tmp_path):
@@ -158,7 +157,7 @@ def test_nameless_component_gets_placeholder_and_others_load(tmp_path):
         {"name": "ok", "version": "2"},
     ]))
     comps = parse_sbom(p)
-    assert [c.name for c in comps] == ["ref-1", "pkg:generic/zed@1", "unnamed-2", "ok"]
+    assert [c.name for c in comps] == ["unnamed-t-cdx-0", "pkg:generic/zed@1", "unnamed-t-cdx-2", "ok"]
     for c in comps[:3]:
         assert c.unknown_fields["name"].reason == Reason.unknown
         assert c.unknown_fields["name"].justification
@@ -177,3 +176,38 @@ def test_bad_hash_entries_skipped(tmp_path):
         {"alg": "SHA-1", "content": "def"}]}]))
     (comp,) = parse_sbom(p)
     assert [(h.algorithm, h.value) for h in comp.hashes] == [("SHA-1", "def")]
+
+
+def test_malformed_cyclonedx_entry_becomes_placeholder(tmp_path):
+    comps = parse_sbom(_write(tmp_path, _cdx([42, {"name": "ok", "version": "1"}])))
+    assert [c.name for c in comps] == ["unnamed-t-cdx-0", "ok"]
+    assert comps[0].unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_malformed_spdx_entry_becomes_placeholder(tmp_path):
+    p = _write(tmp_path, {"spdxVersion": "SPDX-2.3", "packages": [{"name": 5}, "x"]},
+               "s.spdx.json")
+    comps = parse_sbom(p)
+    assert [c.name for c in comps] == ["unnamed-s-spdx-0", "unnamed-s-spdx-1"]
+    assert comps[0].unknown_fields["name"].reason == Reason.unknown
+    assert comps[1].unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_wrong_shaped_optional_fields_treated_as_absent(tmp_path):
+    p = _write(tmp_path, _cdx([{"name": "n", "version": True, "supplier": "acme",
+                                "hashes": "nope", "licenses": {"a": 1}}]))
+    (comp,) = parse_sbom(p)
+    assert comp.name == "n"
+    assert comp.version == "unknown"
+    assert comp.unknown_fields["version"].reason == Reason.unknown
+    assert comp.producer is None
+    assert comp.hashes == [] and comp.licenses == []
+
+
+def test_nameless_components_in_different_files_stay_distinct(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = parse_sbom(_write(tmp_path / "a", _cdx([{"version": "1"}]), "one.cdx.json"))
+    b = parse_sbom(_write(tmp_path / "b", _cdx([{"version": "1"}]), "two.cdx.json"))
+    merged, _ = merge(a + b)
+    assert len(merged) == 2
