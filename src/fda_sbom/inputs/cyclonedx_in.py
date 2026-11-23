@@ -1,0 +1,183 @@
+import json
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.model import Component, Confidence, Hash, Provenance, Reason, UnknownInfo
+from fda_sbom.normalize import identity_key
+
+SOURCE = "existing_sbom"
+
+
+def parse_sbom(path: Path) -> list[Component]:
+    """Parse a CycloneDX or SPDX JSON file. The file is untrusted: it is only
+    read as data, and any malformed content raises UnsupportedFormat."""
+    path = Path(path)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise UnsupportedFormat(f"{path.name}: not readable JSON ({type(e).__name__})") from e
+    if not isinstance(doc, dict):
+        raise UnsupportedFormat(f"{path.name}: not a CycloneDX or SPDX JSON document")
+    try:
+        if doc.get("bomFormat") == "CycloneDX":
+            return _parse_cyclonedx(doc, path.name)
+        if str(doc.get("spdxVersion", "")).startswith("SPDX-"):
+            return _parse_spdx(doc, path.name)
+    except (ValidationError, TypeError, AttributeError, ValueError) as e:
+        raise UnsupportedFormat(f"{path.name}: malformed SBOM content ({type(e).__name__})") from e
+    raise UnsupportedFormat(f"{path.name}: not a CycloneDX or SPDX JSON document")
+
+
+def _str(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("expected string")
+    return value.strip() or None
+
+
+def _list(value: object) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise TypeError("expected list")
+    return value
+
+
+def _dict(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise TypeError("expected object")
+    return value
+
+
+def _build(name: object, version: object, producer: str | None, identifiers: list[str],
+           hashes: list[Hash], licenses: list[str], detail: str) -> Component:
+    version_s = _str(version)
+    unknown: dict[str, UnknownInfo] = {}
+    if version_s is None:
+        unknown["version"] = UnknownInfo(
+            reason=Reason.unknown, justification="version not stated in the source SBOM"
+        )
+    if producer is None:
+        unknown["producer"] = UnknownInfo(
+            reason=Reason.unknown, justification="supplier not stated in the source SBOM"
+        )
+    return Component(
+        name=_str(name) or "",
+        producer=producer,
+        version=version_s or "unknown",
+        identifiers=identifiers,
+        hashes=hashes,
+        licenses=licenses,
+        provenance=[Provenance(source=SOURCE, detail=detail, confidence=Confidence.parsed)],
+        unknown_fields=unknown,
+    )
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
+    comps: list[Component] = []
+    ref_to_id: dict[str, str] = {}
+    by_ref: dict[str, Component] = {}
+    for raw in _list(doc.get("components")):
+        raw = _dict(raw)
+        producer = None
+        for key in ("supplier", "manufacturer"):
+            if raw.get(key) is not None:
+                producer = _str(_dict(raw[key]).get("name"))
+                if producer:
+                    break
+        if producer is None:
+            producer = _str(raw.get("publisher"))
+        identifiers = [i for i in (_str(raw.get("purl")), _str(raw.get("cpe"))) if i]
+        hashes = [
+            Hash(algorithm=str(_dict(h).get("alg", "")), value=str(_dict(h).get("content", "")))
+            for h in _list(raw.get("hashes"))
+        ]
+        licenses: list[str] = []
+        for entry in _list(raw.get("licenses")):
+            entry = _dict(entry)
+            lic = entry.get("license")
+            value = (
+                _str(_dict(lic).get("id")) or _str(_dict(lic).get("name"))
+                if lic is not None
+                else _str(entry.get("expression"))
+            )
+            if value:
+                licenses.append(value)
+        comp = _build(raw.get("name"), raw.get("version"), producer, identifiers,
+                      hashes, _dedupe(licenses), detail)
+        ref = _str(raw.get("bom-ref"))
+        if ref:
+            ref_to_id[ref] = identity_key(comp.name, comp.producer, comp.identifiers)
+            by_ref[ref] = comp
+        comps.append(comp)
+
+    for dep in _list(doc.get("dependencies")):
+        dep = _dict(dep)
+        owner = by_ref.get(_str(dep.get("ref")))
+        if owner is None:
+            continue
+        targets = [ref_to_id[r] for r in map(_str, _list(dep.get("dependsOn"))) if r in ref_to_id]
+        owner.depends_on = _dedupe(owner.depends_on + targets)
+    return comps
+
+
+def _spdx_supplier(value: object) -> str | None:
+    s = _str(value)
+    if s is None or s.upper() == "NOASSERTION":
+        return None
+    for prefix in ("Organization:", "Person:"):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+    return s or None
+
+
+def _parse_spdx(doc: dict, detail: str) -> list[Component]:
+    comps: list[Component] = []
+    spdx_to: dict[str, tuple[Component, str]] = {}
+    for raw in _list(doc.get("packages")):
+        raw = _dict(raw)
+        identifiers = []
+        for ref in _list(raw.get("externalRefs")):
+            ref = _dict(ref)
+            if ref.get("referenceType") in ("purl", "cpe22Type", "cpe23Type"):
+                loc = _str(ref.get("referenceLocator"))
+                if loc:
+                    identifiers.append(loc)
+        hashes = [
+            Hash(algorithm=str(_dict(h).get("algorithm", "")),
+                 value=str(_dict(h).get("checksumValue", "")))
+            for h in _list(raw.get("checksums"))
+        ]
+        licenses = []
+        for key in ("licenseConcluded", "licenseDeclared"):
+            lic = _str(raw.get(key))
+            if lic and lic.upper() not in ("NOASSERTION", "NONE"):
+                licenses.append(lic)
+                break
+        comp = _build(raw.get("name"), raw.get("versionInfo"), _spdx_supplier(raw.get("supplier")),
+                      _dedupe(identifiers), hashes, licenses, detail)
+        comps.append(comp)
+        spdx_id = _str(raw.get("SPDXID"))
+        if spdx_id:
+            spdx_to[spdx_id] = (comp, identity_key(comp.name, comp.producer, comp.identifiers))
+
+    for rel in _list(doc.get("relationships")):
+        rel = _dict(rel)
+        a, b = _str(rel.get("spdxElementId")), _str(rel.get("relatedSpdxElement"))
+        kind = _str(rel.get("relationshipType"))
+        if kind == "DEPENDENCY_OF":
+            a, b = b, a  # "X DEPENDENCY_OF Y" means Y depends on X
+        elif kind != "DEPENDS_ON":
+            continue
+        if a in spdx_to and b in spdx_to:
+            owner, target_id = spdx_to[a][0], spdx_to[b][1]
+            if target_id not in owner.depends_on:
+                owner.depends_on.append(target_id)
+    return comps

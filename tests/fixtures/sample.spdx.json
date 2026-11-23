@@ -1,0 +1,30 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "sample",
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-openssl",
+      "name": "openssl",
+      "versionInfo": "3.0.13",
+      "supplier": "Organization: OpenSSL Project",
+      "licenseConcluded": "Apache-2.0",
+      "externalRefs": [
+        {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+         "referenceLocator": "pkg:generic/openssl@3.0.13"}
+      ],
+      "checksums": [{"algorithm": "SHA256", "checksumValue": "abc123"}]
+    },
+    {
+      "SPDXID": "SPDXRef-zlib",
+      "name": "zlib",
+      "versionInfo": "1.3.1",
+      "licenseConcluded": "NOASSERTION"
+    },
+    {"SPDXID": "SPDXRef-app", "name": "device-app", "versionInfo": "2.0.0"}
+  ],
+  "relationships": [
+    {"spdxElementId": "SPDXRef-app", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-openssl"},
+    {"spdxElementId": "SPDXRef-zlib", "relationshipType": "DEPENDENCY_OF", "relatedSpdxElement": "SPDXRef-app"}
+  ]
+}
