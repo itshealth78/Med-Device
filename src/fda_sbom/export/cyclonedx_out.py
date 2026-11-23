@@ -2,6 +2,7 @@ import json
 
 from fda_sbom.export._common import (
     TOOL_NAME,
+    cdx_license_ids,
     classify_license,
     content_uuid,
     doc_gap_value,
@@ -11,10 +12,16 @@ from fda_sbom.export._common import (
     utc_iso,
 )
 from fda_sbom.gaps import Gap, summarize
+from fda_sbom.inputs.sanitize import scrub
 from fda_sbom.model import Component, SbomDocument
 
 SPEC_VERSION = "1.6"
 MAX_VERSION = 1024
+ROOT_REF = "device-root"
+REDACTED_NOTE = ("contained credential-shaped text or exceeded the length limit; "
+                 "value altered")
+VULN_NOTE = ("Components listed as not covered were NOT assessed for known vulnerabilities; "
+             "absence of vulnerability entries for them does not mean none exist.")
 DRAFT_NOTICE = "drafting aid: the manufacturer reviews, owns, and submits this document"
 
 # Provenance source -> CycloneDX lifecycle phase (SBOM Generation Context).
@@ -35,7 +42,8 @@ def _prop(name: str, value: object) -> dict:
 
 
 def _unique(items: list[dict]) -> list[dict]:
-    # the schema requires unique properties; only exact duplicates are collapsed
+    # only exact duplicates are collapsed (the 1.6 schema does not require this for
+    # properties, but it keeps lists such as vulnerabilities uniqueItems-safe)
     seen: set[str] = set()
     out = []
     for item in items:
@@ -50,7 +58,7 @@ def _assign_refs(components: list[Component]) -> list[str]:
     """One unique, valid bom-ref per component: the id when it is usable and not yet
     taken, else c-<index>-<slug of name>."""
     refs: list[str] = []
-    taken: set[str] = set()
+    taken: set[str] = {ROOT_REF}
     for index, c in enumerate(components):
         ref = c.id if c.id and not c.id.startswith("urn:cdx:") and c.id not in taken else None
         if ref is None:
@@ -64,11 +72,12 @@ def _assign_refs(components: list[Component]) -> list[str]:
 
 def _licenses(c: Component) -> list[dict]:
     classified = [(text, classify_license(text)) for text in c.licenses]
-    if len(classified) == 1 and classified[0][1] and classified[0][1][0] == "expression":
+    if (len(classified) == 1 and classified[0][1]
+            and classified[0][1][0] == "expression"):
         return [{"expression": classified[0][1][1]}]  # an expression cannot sit beside licenses
     out = []
     for text, kind in classified:
-        if kind and kind[0] == "id":
+        if kind and kind[0] == "id" and kind[1] in cdx_license_ids():
             out.append({"license": {"id": kind[1]}})
         else:
             out.append({"license": {"name": text}})
@@ -76,14 +85,18 @@ def _licenses(c: Component) -> list[dict]:
 
 
 def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
-              orphan_gaps: list[Gap]) -> dict:
+              orphan_gaps: list[Gap], refs: list[str]) -> dict:
     sources = sorted({p.source for c in doc.components for p in c.provenance})
     phases = {_PHASES[s] for s in sources if s in _PHASES}
     done = summarize(doc, gaps)
+    device, device_altered = scrub(doc.device_name)
+    author, author_altered = scrub(doc.author)
+    not_covered = [ref for c, ref in zip(doc.components, refs)
+                   if c.lookup_status.get("vuln") != "ok"]
     properties = [
         _prop("fda:generation_context", ",".join(sources)),
         _prop("fda:author_signature", "not signed"),
-        _prop("fda:device", doc.device_name),
+        _prop("fda:device", device),
         _prop("fda:build_version", doc.build_version),
         _prop("fda:completeness.total", done.total),
         _prop("fda:completeness.verified", done.verified),
@@ -91,8 +104,19 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
         _prop("fda:completeness.with_gaps", done.with_gaps),
         _prop("fda:completeness.gap_count", done.gap_count),
         _prop("fda:completeness.duplicate_ids", done.duplicate_ids),
-        _prop("fda:draft", DRAFT_NOTICE),
+        _prop("fda:vuln_assessment.complete", "false" if not_covered else "true"),
+        _prop("fda:vuln_assessment.not_covered", len(not_covered)),
     ]
+    properties.extend(_prop("fda:vuln_assessment.not_covered_ref", r) for r in not_covered)
+    if not_covered:
+        properties.append(_prop("fda:vuln_assessment.note", VULN_NOTE))
+    properties.append(_prop("fda:draft", DRAFT_NOTICE))
+    if device_altered:
+        properties.append(_prop("fda:unknown.device_name_redacted", REDACTED_NOTE))
+    if author_altered:
+        properties.append(_prop("fda:unknown.author_redacted", REDACTED_NOTE))
+    if not author:
+        properties.append(_prop("fda:unknown.author", "unknown: no SBOM author provided"))
     if doc.generation_context:
         properties.append(_prop("fda:generation_context.declared", doc.generation_context))
     for g in gaps:
@@ -104,10 +128,13 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
         "timestamp": utc_iso(doc.created),
         "tools": {"components": [{"type": "application", "name": TOOL_NAME,
                                   "version": tool_version}]},
-        "authors": [{"name": doc.author}],
     }
+    if author:
+        meta["authors"] = [{"name": author}]
     if phases:
         meta["lifecycles"] = [{"phase": p} for p in _PHASE_ORDER if p in phases]
+    meta["component"] = {"type": "device", "bom-ref": ROOT_REF, "name": device or "device",
+                         "version": doc.build_version}
     meta["properties"] = _unique(properties)
     return meta
 
@@ -116,7 +143,8 @@ def _component(c: Component, ref: str, id_to_ref: dict[str, str],
                gaps: list[Gap]) -> dict:
     out: dict = {"type": "library", "bom-ref": ref, "name": c.name}
     props: list[dict] = []
-    if c.producer is not None:
+    has_producer = c.producer is not None and bool(c.producer.strip())
+    if has_producer:
         out["supplier"] = {"name": c.producer}
     out["version"] = c.version[:MAX_VERSION]
     if len(c.version) > MAX_VERSION:  # the schema caps version at 1024 characters
@@ -141,8 +169,11 @@ def _component(c: Component, ref: str, id_to_ref: dict[str, str],
     licenses = _licenses(c)
     if licenses:
         out["licenses"] = licenses
+    for field, present in (("hashes", c.hashes), ("licenses", c.licenses)):
+        if not present and field not in c.unknown_fields:
+            props.append(_prop(f"fda:unknown.{field}", "unknown: not provided by any input"))
 
-    if c.producer is None:
+    if not has_producer:
         props.append(_prop("fda:producer", "unknown"))
         if "producer" not in c.unknown_fields:
             props.append(_prop("fda:unknown.producer", "unknown: producer not provided"))
@@ -167,7 +198,7 @@ def _component(c: Component, ref: str, id_to_ref: dict[str, str],
 
 
 def _vulnerabilities(components: list[Component], refs: list[str]) -> list[dict]:
-    out = []
+    out: list[dict] = []
     for c, ref in zip(components, refs):
         for v in c.vulnerabilities:
             entry: dict = {"id": v.id, "source": {"name": v.source},
@@ -177,7 +208,7 @@ def _vulnerabilities(components: list[Component], refs: list[str]) -> list[dict]
             entry["properties"] = [_prop("fda:in_kev", "true" if v.in_kev else "false"),
                                    _prop("fda:looked_up_on", v.looked_up_on.isoformat())]
             out.append(entry)
-    return out
+    return _unique(out)
 
 
 def to_cyclonedx(doc: SbomDocument, gaps: list[Gap], tool_version: str) -> dict:
@@ -199,19 +230,28 @@ def to_cyclonedx(doc: SbomDocument, gaps: list[Gap], tool_version: str) -> dict:
     components = [_component(c, ref, id_to_ref, by_component.get(c.id, []))
                   for c, ref in zip(doc.components, refs)]
     dependencies = []
+    depended_on: set[str] = set()
+    unknown_graph: list[str] = []
     for c, ref in zip(doc.components, refs):
         targets = [id_to_ref[d] for d in dict.fromkeys(c.depends_on) if d in id_to_ref]
         dependencies.append({"ref": ref, "dependsOn": targets})
+        depended_on.update(t for t in targets if t != ref)
+        if not targets:
+            unknown_graph.append(ref)  # an empty dependsOn is not a claim of "none"
+    top_level = [ref for ref in refs if ref not in depended_on]
+    dependencies.insert(0, {"ref": ROOT_REF, "dependsOn": top_level})
 
     bom: dict = {
         "bomFormat": "CycloneDX",
         "specVersion": SPEC_VERSION,
-        "serialNumber": f"urn:uuid:{content_uuid(doc)}",
+        "serialNumber": f"urn:uuid:{content_uuid(doc, gaps)}",
         "version": 1,
-        "metadata": _metadata(doc, gaps, tool_version, orphan_gaps),
+        "metadata": _metadata(doc, gaps, tool_version, orphan_gaps, refs),
         "components": components,
         "dependencies": dependencies,
     }
+    if unknown_graph:
+        bom["compositions"] = [{"aggregate": "unknown", "dependencies": unknown_graph}]
     vulns = _vulnerabilities(doc.components, refs)
     if vulns:  # no "none found" marker for any component, ever
         bom["vulnerabilities"] = vulns

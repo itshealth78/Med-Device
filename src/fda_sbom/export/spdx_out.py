@@ -17,7 +17,11 @@ from fda_sbom.export._common import (
     split_identifiers,
     utc_iso,
 )
+from fda_sbom.gaps import Gap
+from fda_sbom.inputs.sanitize import scrub
 from fda_sbom.model import Component, SbomDocument
+
+ROOT_ID = "SPDXRef-DeviceRoot"
 
 _SPDX_ID_BAD = re.compile(r"[^A-Za-z0-9.-]+")
 
@@ -33,9 +37,10 @@ def _license(c: Component) -> tuple[str, str | None]:
         return "NOASSERTION", None
     parsed = [classify_license(t) for t in c.licenses]
     if all(parsed):
-        parts = [p[1] if p[0] == "id" else f"({p[1]})" for p in parsed if p]
-        value = parts[0].strip("()") if len(parts) == 1 else " AND ".join(parts)
-        return value, None
+        texts = [p[1] for p in parsed if p]
+        if len(texts) == 1:
+            return texts[0], None
+        return " AND ".join(t if " " not in t else f"({t})" for t in texts), None
     return "NOASSERTION", "License text as provided: " + "; ".join(one_line(t) for t in c.licenses)
 
 
@@ -66,8 +71,8 @@ def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
         pkg["versionInfo"] = c.version
     else:
         notes.append("version unknown")
-    pkg["supplier"] = (f"Organization: {one_line(c.producer)}" if c.producer
-                       else "NOASSERTION")
+    producer = one_line(c.producer) if c.producer else ""
+    pkg["supplier"] = f"Organization: {producer}" if producer else "NOASSERTION"
     pkg.update(downloadLocation="NOASSERTION", filesAnalyzed=False,
                licenseConcluded="NOASSERTION")
     declared, license_note = _license(c)
@@ -78,7 +83,9 @@ def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
     checksums = []
     for h in c.hashes:
         mapped = map_hash(h)
-        if mapped:
+        if mapped and mapped[1] == "BLAKE3" and len(mapped[2]) < 256:
+            notes.append(f"BLAKE3: {mapped[2]}")  # spdx-tools requires >= 256 hex digits
+        elif mapped:
             checksums.append({"algorithm": mapped[1], "checksumValue": mapped[2].lower()})
         else:
             notes.append(f"hash not exportable: {one_line(h.algorithm)}={one_line(h.value)}")
@@ -103,11 +110,23 @@ def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
     return pkg
 
 
-def to_spdx(doc: SbomDocument) -> dict:
+def _root(doc: SbomDocument) -> dict:
+    device = one_line(scrub(doc.device_name)[0]) or "device"
+    pkg: dict = {"SPDXID": ROOT_ID, "name": device}
+    version = one_line(scrub(doc.build_version)[0])
+    if version:
+        pkg["versionInfo"] = version
+    pkg.update(downloadLocation="NOASSERTION", filesAnalyzed=False,
+               licenseConcluded="NOASSERTION", licenseDeclared="NOASSERTION",
+               comment="The device this SBOM describes.")
+    return pkg
+
+
+def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
     """SPDX 2.3 JSON as a dict. Customer text appears only in package fields and
     the creator line, sanitized; never in the document name or namespace."""
     ids: list[str] = []
-    taken: set[str] = set()
+    taken: set[str] = {ROOT_ID}
     for index, c in enumerate(doc.components):
         spdx_id = f"SPDXRef-{_spdx_slug(c.name)}-{index}"
         while spdx_id in taken:
@@ -118,16 +137,24 @@ def to_spdx(doc: SbomDocument) -> dict:
     for c, spdx_id in zip(doc.components, ids):
         id_to_spdx.setdefault(c.id, spdx_id)
 
-    packages = [_package(c, i, id_to_spdx) for c, i in zip(doc.components, ids)]
+    packages = [_root(doc)] + [_package(c, i, id_to_spdx) for c, i in zip(doc.components, ids)]
     relationships = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
-                      "relatedSpdxElement": i} for i in ids]
+                      "relatedSpdxElement": ROOT_ID}]
+    edges: list[dict] = []
+    depended_on: set[str] = set()
     for c, spdx_id in zip(doc.components, ids):
         for dep in dict.fromkeys(c.depends_on):
             if dep in id_to_spdx:
-                relationships.append({"spdxElementId": spdx_id, "relationshipType": "DEPENDS_ON",
-                                      "relatedSpdxElement": id_to_spdx[dep]})
+                target = id_to_spdx[dep]
+                edges.append({"spdxElementId": spdx_id, "relationshipType": "DEPENDS_ON",
+                              "relatedSpdxElement": target})
+                if target != spdx_id:
+                    depended_on.add(target)
+    relationships.extend({"spdxElementId": ROOT_ID, "relationshipType": "CONTAINS",
+                          "relatedSpdxElement": i} for i in ids if i not in depended_on)
+    relationships.extend(edges)
     creators = [f"Tool: {TOOL_NAME}"]
-    author = one_line(doc.author)
+    author = one_line(scrub(doc.author)[0])
     if author:
         creators.append(f"Organization: {author}")
     return {
@@ -135,7 +162,7 @@ def to_spdx(doc: SbomDocument) -> dict:
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
         "name": f"{TOOL_NAME}-{short_digest(doc.device_name, doc.build_version)}",
-        "documentNamespace": f"https://{TOOL_NAME}.invalid/spdx/{content_uuid(doc)}",
+        "documentNamespace": f"https://{TOOL_NAME}.invalid/spdx/{content_uuid(doc, gaps)}",
         "creationInfo": {"created": utc_iso(doc.created), "creators": creators},
         "packages": packages,
         "relationships": relationships,

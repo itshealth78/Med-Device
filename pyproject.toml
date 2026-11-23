@@ -32,3 +32,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "-m 'not slow'"
+markers = ["slow: validates a 5000-component document with the real validators (run with -m slow)"]

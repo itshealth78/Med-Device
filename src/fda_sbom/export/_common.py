@@ -1,10 +1,14 @@
+import base64
+import binascii
 import hashlib
 import json
 import re
 import uuid
 from datetime import datetime, timezone
 from functools import lru_cache
+from pathlib import Path
 
+from cyclonedx.schema import _res
 from license_expression import get_spdx_licensing
 
 from fda_sbom.model import Component, Hash, SbomDocument
@@ -34,10 +38,15 @@ def utc_iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def content_uuid(doc: SbomDocument) -> uuid.UUID:
-    """uuid5 over a canonical JSON of the components: reproducible, not random."""
-    canonical = json.dumps([c.model_dump(mode="json") for c in doc.components],
-                           sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+def content_uuid(doc: SbomDocument, gaps: list | None = None) -> uuid.UUID:
+    """uuid5 over a canonical JSON of the whole document (components, device, build,
+    author, created, context) and the gap list: reproducible, not random, and two
+    different SBOMs of the same components do not share an identity. The customer
+    text only feeds the hash."""
+    canonical = json.dumps(
+        {"doc": doc.model_dump(mode="json"),
+         "gaps": [g.model_dump(mode="json") for g in gaps or []]},
+        sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return uuid.uuid5(_NAMESPACE, canonical)
 
 
@@ -78,12 +87,25 @@ _HASHES: dict[str, tuple[str, str, tuple[int, ...]]] = {
 _HEX = re.compile(r"[0-9a-fA-F]+")
 
 
+def _to_hex(value: str) -> str | None:
+    """The value as hex: hex stays as is, base64 (standard or URL-safe) is converted
+    losslessly; anything else is None."""
+    if _HEX.fullmatch(value):
+        return value
+    bare = value.rstrip("=").replace("-", "+").replace("_", "/")
+    try:
+        raw = base64.b64decode(bare + "=" * (-len(bare) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw.hex() if raw else None
+
+
 def map_hash(h: Hash) -> tuple[str, str, str] | None:
-    """(CycloneDX alg, SPDX alg, value) when the algorithm is known and the value
-    is hex of a length the schemas accept; None otherwise."""
+    """(CycloneDX alg, SPDX alg, hex value) when the algorithm is known and the value
+    is hex (or base64) of a length the schemas accept; None otherwise."""
     entry = _HASHES.get(re.sub(r"[-_ ]", "", h.algorithm).upper())
-    value = h.value.strip()
-    if entry is None or not _HEX.fullmatch(value) or len(value) not in entry[2]:
+    value = _to_hex(h.value.strip())
+    if entry is None or value is None or len(value) not in entry[2]:
         return None
     return entry[0], entry[1], value
 
@@ -93,11 +115,20 @@ def _licensing():
     return get_spdx_licensing()
 
 
+@lru_cache(maxsize=1)
+def cdx_license_ids() -> frozenset[str]:
+    """The license ids the CycloneDX 1.6 schema accepts in `license.id`."""
+    schema = json.loads((Path(_res.__file__).parent / "spdx.SNAPSHOT.schema.json")
+                        .read_text(encoding="utf-8"))
+    return frozenset(schema["enum"])
+
+
 def classify_license(text: str) -> tuple[str, str] | None:
     """("id" | "expression", canonical text) when `text` is a valid SPDX license id
-    or expression per the installed license-expression list; None otherwise."""
+    or expression per the installed license-expression list; None otherwise. A
+    LicenseRef-* is never classified: it needs extracted license text to be valid."""
     text = text.strip()
-    if not text or len(text) > 500:
+    if not text or len(text) > 500 or "licenseref" in text.lower():
         return None
     try:
         lic = _licensing()
