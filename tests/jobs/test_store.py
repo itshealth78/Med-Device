@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from fda_sbom.jobs import InputKind, JobError, JobLocked, JobNotFound, JobStore, PurgeResult, UploadRejected
+from fda_sbom.jobs.errors import JobBusy
 from fda_sbom.jobs import store as store_module
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -63,7 +64,7 @@ def test_create_get_roundtrip(store, clock):
 
 def test_schema_is_versioned_wal_with_foreign_keys(store):
     conn = sqlite3.connect(store._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     conn.close()
 
@@ -739,3 +740,190 @@ def test_delete_job_removes_a_tree_deeper_than_the_recursion_and_descriptor_limi
     blocked.chmod(0o000)
     store.delete_job(job, "alice")
     assert not _job_dir(store, job).exists()
+
+
+# ------------------------------------------------------------ results blobs (Task 12b)
+
+def _finalize(store, job_id):
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    conn.execute("UPDATE jobs SET status = 'finalized' WHERE id = ?", (job_id,))
+    conn.commit()
+    conn.close()
+
+
+def test_result_roundtrip_and_missing_is_none(store, job):
+    assert store.read_result(job, "alice", "answers.json") is None
+    store.write_result(job, "alice", "answers.json", b'{"a": 1}')
+    assert store.read_result(job, "alice", "answers.json") == b'{"a": 1}'
+    store.write_result(job, "alice", "answers.json", b"2")
+    assert store.read_result(job, "alice", "answers.json") == b"2"
+
+
+def test_result_file_is_private_under_results_dir(store, job):
+    store.write_result(job, "alice", "result.json", b"x")
+    path = _job_dir(store, job) / "results" / "result.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("name", ["", "A.json", "../x", "a/b", ".", "..", ".hidden", "a" * 65, "a b", "a\x00b"])
+def test_result_name_is_validated_before_any_file_access(store, job, name):
+    with pytest.raises(ValueError, match="^invalid result name$"):
+        store.write_result(job, "alice", name, b"x")
+    with pytest.raises(ValueError, match="^invalid result name$"):
+        store.read_result(job, "alice", name)
+    assert list((_job_dir(store, job) / "results").iterdir()) == []
+
+
+def test_result_size_cap_is_20_mib(store, job):
+    store.write_result(job, "alice", "big", b"x" * (20 * 1024 * 1024))
+    with pytest.raises(UploadRejected, match="^upload too large$"):
+        store.write_result(job, "alice", "big2", b"x" * (20 * 1024 * 1024 + 1))
+    assert store.read_result(job, "alice", "big2") is None
+
+
+def test_result_write_to_finalized_job_is_locked(store, job):
+    _finalize(store, job)
+    with pytest.raises(JobLocked, match="^job is finalized$"):
+        store.write_result(job, "alice", "result.json", b"x")
+
+
+def test_result_foreign_owner_is_not_found(store, job):
+    store.write_result(job, "alice", "result.json", b"x")
+    with pytest.raises(JobNotFound):
+        store.read_result(job, "mallory", "result.json")
+    with pytest.raises(JobNotFound):
+        store.write_result(job, "mallory", "result.json", b"y")
+
+
+def test_failed_result_replace_keeps_old_content_and_leaves_no_temp_file(store, job, monkeypatch):
+    store.write_result(job, "alice", "result.json", b"old")
+
+    def boom(src, dst):
+        raise OSError("disk")
+    monkeypatch.setattr(store_module.os, "replace", boom)
+    with pytest.raises(JobError, match="^job storage error$"):
+        store.write_result(job, "alice", "result.json", b"new")
+    monkeypatch.undo()
+    assert store.read_result(job, "alice", "result.json") == b"old"
+    assert [p.name for p in (_job_dir(store, job) / "results").iterdir()] == ["result.json"]
+
+
+def test_result_symlink_in_results_dir_is_not_followed(store, job, tmp_path):
+    store.write_result(job, "alice", "a", b"x")
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"top secret")
+    link = _job_dir(store, job) / "results" / "link"
+    link.symlink_to(secret)
+    assert store.read_result(job, "alice", "link") is None
+
+
+def test_delete_job_removes_results(store, job):
+    store.write_result(job, "alice", "result.json", b"x")
+    store.delete_job(job, "alice")
+    assert not _job_dir(store, job).exists()
+
+
+# ---------------------------------------------------------------- run lock
+
+def test_begin_run_twice_raises_busy_until_end_run(store, job):
+    store.begin_run(job, "alice")
+    with pytest.raises(JobBusy, match="^job is already running$"):
+        store.begin_run(job, "alice")
+    store.end_run(job, "alice")
+    store.begin_run(job, "alice")
+
+
+def test_stale_run_lock_is_taken_over_after_the_ttl(store, job, clock):
+    store.begin_run(job, "alice")
+    clock.t += timedelta(seconds=1799)
+    with pytest.raises(JobBusy):
+        store.begin_run(job, "alice")
+    clock.t += timedelta(seconds=1)
+    store.begin_run(job, "alice")  # exactly the ttl: stale
+
+
+def test_run_lock_ttl_is_configurable(tmp_path, clock):
+    s = JobStore(tmp_path / "d2", now=clock, run_lock_ttl_s=10)
+    j = s.create_job("alice", "d", "1")
+    s.begin_run(j, "alice")
+    clock.t += timedelta(seconds=10)
+    s.begin_run(j, "alice")
+
+
+def test_two_threads_begin_run_exactly_one_wins(store, job):
+    results = []
+    barrier = threading.Barrier(2)
+
+    def attempt():
+        barrier.wait()
+        try:
+            store.begin_run(job, "alice")
+            results.append("won")
+        except JobBusy:
+            results.append("busy")
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["busy", "won"]
+
+
+def test_begin_run_on_finalized_job_is_locked_and_foreign_is_not_found(store, job):
+    with pytest.raises(JobNotFound):
+        store.begin_run(job, "mallory")
+    with pytest.raises(JobNotFound):
+        store.end_run(job, "mallory")
+    _finalize(store, job)
+    with pytest.raises(JobLocked):
+        store.begin_run(job, "alice")
+
+
+# --------------------------------------------------------- schema upgrade
+
+_V1_SCHEMA = (
+    "CREATE TABLE jobs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, device_name TEXT NOT NULL,"
+    " build_version TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',"
+    " keep_source INTEGER NOT NULL DEFAULT 0, finalized_by TEXT, finalized_at TEXT)",
+    "CREATE TABLE uploads (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, display_name TEXT NOT NULL,"
+    " stored_name TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,"
+    " created TEXT NOT NULL, purged INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX uploads_job ON uploads(job_id)")
+
+
+def test_store_upgrades_a_version_1_database_and_keeps_its_jobs(tmp_path, clock):
+    data = tmp_path / "old"
+    data.mkdir(mode=0o700)
+    job_id = "a" * 32
+    conn = sqlite3.connect(data / "jobs.sqlite3")
+    for statement in _V1_SCHEMA:
+        conn.execute(statement)
+    conn.execute("INSERT INTO jobs (id, owner_id, device_name, build_version, created)"
+                 " VALUES (?, 'alice', 'Pump', '1', '2026-01-01T00:00:00+00:00')", (job_id,))
+    conn.execute("PRAGMA user_version=1")
+    conn.commit()
+    conn.close()
+    (data / job_id / "uploads").mkdir(parents=True)
+    (data / job_id / "work").mkdir()
+    s = JobStore(data, now=clock)
+    assert s.get_job(job_id, "alice").device_name == "Pump"
+    s.begin_run(job_id, "alice")
+    with pytest.raises(JobBusy):
+        s.begin_run(job_id, "alice")
+    s.end_run(job_id, "alice")
+    s.write_result(job_id, "alice", "result.json", b"x")
+    conn = sqlite3.connect(data / "jobs.sqlite3")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 2
+    conn.close()
+
+
+def test_future_schema_version_is_still_refused(tmp_path):
+    data = tmp_path / "future"
+    data.mkdir(mode=0o700)
+    conn = sqlite3.connect(data / "jobs.sqlite3")
+    conn.execute("PRAGMA user_version=3")
+    conn.close()
+    with pytest.raises(JobError, match="^unsupported job store schema version$"):
+        JobStore(data)

@@ -18,3 +18,7 @@ class UnsafeArchive(JobError):
 
 class JobLocked(JobError):
     """The job is finalized and no longer accepts changes."""
+
+
+class JobBusy(JobError):
+    """A pipeline run is already in progress for this job."""

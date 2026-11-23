@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
@@ -14,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 
 from fda_sbom.inputs.sanitize import MAX_INPUT, safe_text
-from fda_sbom.jobs.errors import JobError, JobLocked, JobNotFound, UploadRejected
+from fda_sbom.jobs.errors import JobBusy, JobError, JobLocked, JobNotFound, UploadRejected
 
 # Everything under the data directory is customer-confidential: ids are unguessable, paths
 # are verified, nothing follows symlinks, and no exception carries a name, owner id or path.
@@ -28,12 +29,17 @@ JOB_FULL = "job size limit exceeded"
 TOO_MANY = "upload count limit exceeded"
 BAD_KIND = "unknown input kind"
 LOCKED = "job is finalized"
+BUSY = "job is already running"
+BAD_RESULT_NAME = "invalid result name"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_RESULT_BYTES = 20 * 1024 * 1024
+RUN_LOCK_TTL_S = 1800
 MAX_AGE_DAYS = 36_500
 DB_TIMEOUT = 30
 CHECKPOINT_TIMEOUT = 1
 _ID = re.compile(r"[0-9a-f]{32}")
+_RESULT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # no leading dot: temp files start with one
 _STORED_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 MAX_OWNER = 128
 MAX_TEXT = 200
@@ -42,7 +48,7 @@ MAX_FILENAME_SCAN = 1000  # longer names are cut before scrubbing; no real file 
 STORED_STEM = 80
 STORED_EXT = 16
 
-_SCHEMA = ("""
+_SCHEMA_V1 = ("""
 CREATE TABLE jobs (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL,
@@ -65,6 +71,12 @@ CREATE TABLE uploads (
     created TEXT NOT NULL,
     purged INTEGER NOT NULL DEFAULT 0
 )""", "CREATE INDEX uploads_job ON uploads(job_id)")
+
+# upgrade statements, keyed by the version they upgrade FROM (each leads to the next version)
+_MIGRATIONS = {
+    1: ("ALTER TABLE jobs ADD COLUMN running INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE jobs ADD COLUMN run_started TEXT"),
+}
 
 
 def utc_now() -> datetime:
@@ -252,8 +264,9 @@ def _stored_part(base: str) -> str:
 class JobStore:
     def __init__(self, data_dir: Path, *, now: Callable[[], datetime] = utc_now,
                  max_upload_bytes: int = 100 * 1024 * 1024, max_job_bytes: int = 500 * 1024 * 1024,
-                 max_uploads_per_job: int = 200):
+                 max_uploads_per_job: int = 200, run_lock_ttl_s: int = RUN_LOCK_TTL_S):
         self._now = now
+        self._run_ttl = timedelta(seconds=run_lock_ttl_s)
         self._timeout = DB_TIMEOUT
         self._max_upload = max_upload_bytes
         self._max_job = max_job_bytes
@@ -299,11 +312,15 @@ class JobStore:
         with self._conn(write=True) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
-                for statement in _SCHEMA:
+                for statement in _SCHEMA_V1:
                     conn.execute(statement)
-                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            elif version != SCHEMA_VERSION:
+                version = 1
+            if not 1 <= version <= SCHEMA_VERSION:
                 raise JobError("unsupported job store schema version")
+            for current in range(version, SCHEMA_VERSION):
+                for statement in _MIGRATIONS[current]:
+                    conn.execute(statement)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
 
@@ -332,6 +349,7 @@ class JobStore:
         _make_private_dir(job_dir)
         _make_private_dir(job_dir / "uploads")
         _make_private_dir(job_dir / "work")
+        _make_private_dir(job_dir / "results")
 
     # ---------------------------------------------------------------- jobs
 
@@ -477,6 +495,129 @@ class JobStore:
         if not regular:
             raise JobNotFound(NOT_FOUND)
         return path
+
+    # ------------------------------------------------------------ work area
+
+    @_guarded
+    def work_dir(self, job_id: str, owner_id: str) -> Path:
+        """<job>/work, where archives are extracted for one run (never a symlink)."""
+        _check_id(job_id)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        work = self._sub_dir(job_id, "work")
+        if work is None:
+            raise JobError(STORAGE)
+        return work
+
+    @_guarded
+    def clear_work(self, job_id: str, owner_id: str) -> None:
+        """Delete everything extracted under <job>/work (customer source), keep the empty directory."""
+        work = self.work_dir(job_id, owner_id)
+        try:
+            _remove_tree(work)
+            _make_private_dir(work)
+        except OSError:
+            raise JobError(STORAGE) from None
+
+    # ------------------------------------------------------------- run lock
+
+    @_guarded
+    def begin_run(self, job_id: str, owner_id: str) -> None:
+        """Compare-and-set under the write lock: JobBusy while another run holds it, unless
+        that run started at least run_lock_ttl_s ago (a crashed run), which is taken over."""
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            job = self._owned(conn, job_id, owner_id)
+            if job["status"] != "open":
+                raise JobLocked(LOCKED)
+            started = _time(job["run_started"])
+            if job["running"] and started is not None and \
+                    datetime.fromisoformat(self._stamp()) - started < self._run_ttl:
+                raise JobBusy(BUSY)
+            conn.execute("UPDATE jobs SET running = 1, run_started = ? WHERE id = ?",
+                         (self._stamp(), job_id))
+
+    @_guarded
+    def end_run(self, job_id: str, owner_id: str) -> None:
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            self._owned(conn, job_id, owner_id)
+            conn.execute("UPDATE jobs SET running = 0, run_started = NULL WHERE id = ?", (job_id,))
+
+    # ------------------------------------------------------------- results
+
+    @staticmethod
+    def _result_name(name: object) -> str:
+        if not isinstance(name, str) or not _RESULT_NAME.fullmatch(name):
+            raise ValueError(BAD_RESULT_NAME)
+        return name
+
+    @_guarded
+    def write_result(self, job_id: str, owner_id: str, name: str, data: bytes) -> None:
+        """Atomically replace <job>/results/<name>: a temp file in the same directory is
+        written, synced and renamed over the target, so a reader or a crash sees the old
+        file or the new one, never a partial one."""
+        _check_id(job_id)
+        name = self._result_name(name)
+        temp: Path | None = None
+        try:
+            with self._conn(write=True) as conn:
+                job = self._owned(conn, job_id, owner_id)
+                if job["status"] != "open":
+                    raise JobLocked(LOCKED)
+                if not isinstance(data, bytes) or len(data) > MAX_RESULT_BYTES:
+                    raise UploadRejected(TOO_LARGE)
+                results = self._results_dir(job_id)
+                temp = results / f".tmp-{uuid.uuid4().hex}"
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    _write_all(fd, data)
+                finally:
+                    os.close(fd)
+                os.replace(temp, results / name)
+                temp = None
+        except BaseException as e:
+            if temp is not None:
+                temp.unlink(missing_ok=True)  # only ever the O_EXCL file this call created
+            if isinstance(e, OSError):
+                raise JobError(STORAGE) from None
+            raise
+
+    def _results_dir(self, job_id: str) -> Path:
+        """<job>/results, created on first use (jobs from the 12a layout have none). Never a symlink."""
+        path = self._job_dir(job_id) / "results"
+        if not path.exists() and not path.is_symlink():
+            _make_private_dir(path)
+        if Path(os.path.realpath(path)) != path or not path.is_dir():
+            raise JobError(STORAGE)
+        return path
+
+    @_guarded
+    def read_result(self, job_id: str, owner_id: str, name: str) -> bytes | None:
+        _check_id(job_id)
+        name = self._result_name(name)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        path = self._job_dir(job_id) / "results" / name
+        if Path(os.path.realpath(path.parent)) != path.parent:
+            raise JobError(STORAGE)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None  # a symlink or other refusal: never followed, never served
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULT_BYTES:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return f.read(MAX_RESULT_BYTES + 1)
+        except OSError:
+            raise JobError(STORAGE) from None
+        finally:
+            os.close(fd)
 
     # ----------------------------------------------------- purge and delete
 
