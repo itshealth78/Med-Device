@@ -85,8 +85,24 @@ def test_header_shows_device_build_and_date():
 
 
 def test_no_clearance_language():
-    html = render([comp("a"), comp("b", lookup_status={"vuln": "failed", "support": "failed"})])
+    flag = lambda k, j="x": {k: UnknownInfo(reason=Reason.unknown, justification=j)}  # noqa: E731
+    comps = [
+        comp("ok"),
+        comp("failed", lookup_status={"vuln": "failed", "support": "failed"},
+             vulnerabilities=[vuln()]),
+        comp("notrun", lookup_status={"vuln": "not_run", "support": "not_run"},
+             unknown_fields=flag("vuln_lookup", "no purl or CPE")),
+        comp("partial", unknown_fields=flag("vuln_lookup")),
+        comp("dropped", unknown_fields=flag("vuln_ids_dropped")),
+        comp("patched", unknown_fields=flag("upstream_match")),
+        comp("noversion", version="unknown"),
+    ]
+    doc = make_doc(comps)
+    gaps = [*analyze(doc, [], ["q1"], today=TODAY),
+            Gap(component_id="ghost", field="f", kind="missing_version", message="m")]
+    html = render_report(doc, gaps, summarize(doc, gaps))
     text = body_without_sentence(html).lower()
+    assert "partly assessed" in text and "component not in document" in text
     assert [w for w in FORBIDDEN if w in text] == []
 
 
@@ -99,7 +115,7 @@ def test_failed_lookup_shown_as_lookup_failed():
 
 def test_not_run_shown_as_not_run_never_none_found():
     html = render([comp("a", lookup_status={"vuln": "not_run", "support": "not_run"})])
-    assert "not run: this component is NOT fully assessed" in html
+    assert "not run (lookup not performed): this component is NOT fully assessed" in html
     assert "No known vulnerabilities" not in html
 
 
@@ -331,7 +347,8 @@ def test_ok_with_dropped_ids_is_partly_assessed_with_reason():
 def test_partly_assessed_component_still_lists_found_vulnerabilities():
     flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="differs")}
     html = render([comp("a", unknown_fields=flag, vulnerabilities=[vuln("CVE-2024-7777")])])
-    assert "CVE-2024-7777" in html and "partly assessed" in html
+    table = html[html.index('id="vulnerabilities"'):html.index('id="support"')]
+    assert "<td>CVE-2024-7777</td>" in table and "partly assessed" in table
 
 
 def test_patched_component_clean_sentence_is_qualified():
@@ -402,3 +419,79 @@ def test_orphan_and_document_level_gaps_labelled():
 def test_support_level_next_to_failed_lookup_marked_from_input():
     html = render([comp("a", lookup_status={"vuln": "ok", "support": "failed"})])
     assert "actively maintained (from input)" in html
+
+
+def names_leak_free(name, *secrets):
+    html = render([comp("a", name=name)])
+    for secret in secrets:
+        assert secret not in html
+    return html
+
+
+def test_name_with_credential_in_middle_of_long_token_leaks_nothing():
+    names_leak_free("x" * 150 + "user:pw@host" + "y" * 150, "user:pw", ":pw@", "pw@host")
+
+
+def test_name_that_is_only_a_credential_shows_placeholder():
+    names_leak_free("user:pw@host", "user:pw", ":pw@")
+    html = names_leak_free("user:pw@", "user:pw", ":pw@")
+    assert "(name withheld: contained credentials or unusable text)" in html
+
+
+def test_long_repeated_credential_url_name_leaks_nothing():
+    names_leak_free("https://u:pw@h/x" * 100, "u:pw", ":pw@")
+
+
+def test_bidi_only_name_shows_unnamed_placeholder():
+    html = render([comp("a", name="\u202e" * 300)])
+    assert "(unnamed component)" in html
+    assert "\u202e" not in html
+
+
+def test_plain_long_name_keeps_199_chars_and_ellipsis():
+    html = render([comp("a", name="x" * 300)])
+    assert "x" * 199 + "\u2026" in html and "x" * 200 not in html
+
+
+@pytest.mark.parametrize("bad,leak", [
+    ("pkg:generic/x?token=abc", "token=abc"),
+    ("https://u:pw@h/x", "u:pw"),
+    ("pkg:generic/a\u202eb\x00c", "\u202e"),
+])
+def test_hostile_identifiers_withheld_or_cleaned(bad, leak):
+    html = render([comp("a", identifiers=[bad])])
+    assert leak not in html and "\x00" not in html
+
+
+def test_realistic_identifiers_unchanged():
+    ids = ["pkg:npm/%40types/node@18.0.0?arch=amd64",
+           "cpe:2.3:a:vendor:product:1.0:*:*:*:*:*:*:*"]
+    html = render([comp("a", identifiers=ids)])
+    assert ", ".join(escape(i) for i in ids) in html
+
+
+def test_unparseable_identifier_shows_withheld_marker():
+    html = render([comp("a", identifiers=["https://u:pw@h/x"])])
+    assert "(identifier withheld)" in html
+
+
+def test_warning_list_capped_at_50_with_exact_count():
+    comps = [comp(f"c{i}", name=f"lib{i:03d}", lookup_status={"vuln": "failed"})
+             for i in range(120)]
+    html = render(comps)
+    warn = html[html.index('class="warn"'):html.index('id="gaps"')]
+    assert "120 components were NOT assessed" in warn
+    assert warn.count("<li><a ") == 50
+    assert "and 70 more (see the vulnerability section for the full list)" in warn
+
+
+def test_ok_with_unknown_version_is_not_covered_never_clean():
+    html = render([comp("a", version="unknown")])
+    assert "1 component was NOT assessed" in html
+    assert "not run (version unknown)" in html
+    assert CLEAN not in html
+
+
+def test_not_run_known_version_no_flag_gets_reason():
+    html = render([comp("a", lookup_status={"vuln": "not_run"})])
+    assert "not run (lookup not performed)" in html

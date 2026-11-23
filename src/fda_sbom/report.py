@@ -1,7 +1,7 @@
 from jinja2 import Environment, PackageLoader, select_autoescape
 
 from fda_sbom.gaps import KIND_ORDER, Completeness, Gap
-from fda_sbom.inputs.sanitize import safe_text
+from fda_sbom.inputs.sanitize import safe_identifier, safe_text
 from fda_sbom.model import Component, SbomDocument, SupportLevel
 
 DRAFT_SENTENCE = "Draft prepared by software. The manufacturer reviews, owns, and submits this document."
@@ -11,6 +11,10 @@ PARTIAL_REASONS = {
     "vuln_ids_dropped": "some vulnerability identifiers were dropped as malformed",
 }
 PATCHED_NOTE = "(locally patched component: matching against upstream versions is unreliable)"
+NAME_WITHHELD = "(name withheld: contained credentials or unusable text)"
+UNNAMED = "(unnamed component)"
+IDENTIFIER_WITHHELD = "(identifier withheld)"
+LIST_LIMIT = 50
 SOURCES = "OSV, CISA KEV"
 SUPPORT_SOURCE = "endoflife.date"
 
@@ -89,13 +93,14 @@ def _support_status(c: Component) -> str:
 def _vuln_status(c: Component) -> str:
     status = c.lookup_status.get("vuln", "not_run")
     if status == "ok":
-        return "ok"
+        # an unknown version cannot have been assessed, whatever an earlier run recorded
+        return "not run (version unknown)" if c.version == "unknown" else "ok"
     if status == "failed":
         return "lookup failed"
     flag = c.unknown_fields.get("vuln_lookup")
     if flag is not None and flag.justification.strip():
         return f"not run ({_text(flag.justification, 300)})"
-    return "not run (version unknown)" if c.version == "unknown" else "not run"
+    return "not run (version unknown)" if c.version == "unknown" else "not run (lookup not performed)"
 
 
 def _partial_reasons(c: Component) -> list[str]:
@@ -105,12 +110,20 @@ def _partial_reasons(c: Component) -> list[str]:
 
 
 def _display(value: str, limit: int = 200) -> str:
-    """safe_text, but a long unbroken value is hard-cut so it stays identifiable."""
-    text = safe_text(value, limit)
-    if text in ("", "\u2026") and value.strip():
-        printable = "".join(ch for ch in value if ch.isprintable())
-        return printable[: limit - 1] + "\u2026" if len(printable) > limit else printable
-    return text
+    """A component name for display: always the scrubbed text (never the original),
+    hard-cut so a long unbroken name stays identifiable."""
+    text = safe_text(value, len(value) + 10).strip()
+    if not text or text == "\u2026":
+        usable = any(ch.isprintable() and not ch.isspace() for ch in value)
+        return NAME_WITHHELD if usable else UNNAMED
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def _identifier(value: str) -> str:
+    clean = safe_identifier(value)
+    if not clean:
+        return IDENTIFIER_WITHHELD
+    return clean if len(clean) <= 200 else clean[:199] + "\u2026"
 
 
 def _plural(n: int, noun: str = "component") -> str:
@@ -133,7 +146,7 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
             "version": _text(c.version),
             "producer": _text(c.producer) if c.producer else "unknown",
             "origin": c.origin.value,
-            "identifiers": [x if len(x) <= 200 else x[:199] + "\u2026" for x in c.identifiers],
+            "identifiers": [_identifier(x) for x in c.identifiers],
             "sources": sorted({p.source for p in c.provenance}),
             "confidence": sorted({p.confidence.value for p in c.provenance}),
             "gap_count": 0,
@@ -199,7 +212,7 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
     return _env.get_template("report.html.j2").render(
         device=_text(doc.device_name), build=_text(doc.build_version, 1024), created=created,
         draft=DRAFT_SENTENCE, done=completeness, rows=rows, groups=groups,
-        not_covered=not_covered, partly=partly, warning=warning, any_ok=any_ok,
+        not_covered=not_covered, partly=partly, list_limit=LIST_LIMIT, warning=warning, any_ok=any_ok,
         sources=sources, vuln_sources=SOURCES, patched_note=PATCHED_NOTE,
         earliest=min(vuln_dates).isoformat() if vuln_dates else "",
         latest=max(vuln_dates).isoformat() if vuln_dates else "",

@@ -33,12 +33,18 @@ th{background:#eee}
 <div class="warn" role="note">
 <p><strong>{{ warning }}</strong></p>
 <ul>
-{% for r in not_covered %}
+{% for r in not_covered[:list_limit] %}
 <li><a href="#c{{ r.i }}">{{ r.name }}</a> {{ r.version }}: <span class="bad">{{ r.vuln_status }}</span></li>
 {% endfor %}
-{% for r in partly %}
+{% if not_covered|length > list_limit %}
+<li>and {{ not_covered|length - list_limit }} more (see the vulnerability section for the full list)</li>
+{% endif %}
+{% for r in partly[:list_limit] %}
 <li><a href="#c{{ r.i }}">{{ r.name }}</a> {{ r.version }}: <span class="bad">partly assessed ({{ r.partial|join("; ") }})</span></li>
 {% endfor %}
+{% if partly|length > list_limit %}
+<li>and {{ partly|length - list_limit }} more (see the vulnerability section for the full list)</li>
+{% endif %}
 </ul>
 </div>
 {% endif %}
