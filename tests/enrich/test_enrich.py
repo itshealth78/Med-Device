@@ -1,0 +1,364 @@
+import json
+from datetime import date, datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from fda_sbom.enrich.clients import (
+    MAX_RESPONSE_BYTES,
+    USER_AGENT,
+    CisaKevClient,
+    EndOfLifeClient,
+    LookupFailed,
+    OsvClient,
+    SupportInfo,
+    VulnRecord,
+)
+from fda_sbom.enrich.enrich import enrich
+from fda_sbom.model import Component, Reason, SupportLevel, UnknownInfo, Vulnerability
+
+TODAY = date(2026, 11, 23)
+PURL = "pkg:pypi/requests"
+
+
+class FakeVuln:
+    def __init__(self, records=None, fail=False):
+        self.records, self.fail, self.calls = records or [], fail, []
+
+    def lookup(self, identifier, version):
+        self.calls.append((identifier, version))
+        if self.fail:
+            raise LookupFailed("down")
+        return self.records
+
+
+class FakeKev:
+    def __init__(self, known=(), fail=False):
+        self.known, self.fail, self.calls = set(known), fail, []
+
+    def is_known_exploited(self, vuln_id):
+        self.calls.append(vuln_id)
+        if self.fail:
+            raise LookupFailed("down")
+        return vuln_id in self.known
+
+
+class FakeSupport:
+    def __init__(self, info=None, fail=False):
+        self.info, self.fail, self.calls = info, fail, []
+
+    def lookup(self, name, version):
+        self.calls.append((name, version))
+        if self.fail:
+            raise LookupFailed("down")
+        return self.info
+
+
+def comp(**kw):
+    base = dict(name="requests", version="2.0.0", identifiers=[PURL])
+    base.update(kw)
+    return Component(**base)
+
+
+def run(components, vuln=None, kev=None, support=None):
+    return enrich(components, vuln or FakeVuln(), kev or FakeKev(), support or FakeSupport(), TODAY)
+
+
+# ------------------------------------------------------------------ enrich
+
+def test_vulns_attached_with_kev_flag():
+    vuln = FakeVuln([VulnRecord(id="GHSA-1", source="OSV", aliases=["CVE-2024-1"]),
+                     VulnRecord(id="GHSA-2", source="OSV")])
+    [c] = run([comp()], vuln, FakeKev({"CVE-2024-1"}))
+    assert [(v.id, v.in_kev, v.looked_up_on) for v in c.vulnerabilities] == [
+        ("GHSA-1", True, TODAY), ("GHSA-2", False, TODAY)]
+    assert c.lookup_status["vuln"] == "ok"
+    assert vuln.calls == [(PURL, "2.0.0")]
+
+
+def test_failed_lookup_marks_failed_not_empty():
+    [c] = run([comp()], FakeVuln(fail=True), support=FakeSupport(fail=True))
+    assert c.lookup_status == {"vuln": "failed", "support": "failed"}
+    assert c.vulnerabilities == []
+    assert c.support_level == SupportLevel.unknown
+
+
+def test_unknown_version_not_looked_up():
+    vuln, kev, support = FakeVuln(), FakeKev(), FakeSupport()
+    [c] = run([comp(version="unknown")], vuln, kev, support)
+    assert c.lookup_status == {"vuln": "not_run", "support": "not_run"}
+    assert vuln.calls == [] and kev.calls == [] and support.calls == []
+
+
+def test_support_info_applied():
+    info = SupportInfo(level=SupportLevel.no_longer_maintained, end_of_support=date(2020, 1, 1))
+    [c] = run([comp()], support=FakeSupport(info))
+    assert c.support_level == SupportLevel.no_longer_maintained
+    assert c.end_of_support == date(2020, 1, 1)
+    assert c.lookup_status["support"] == "ok"
+
+
+def test_no_support_info_stays_unknown():
+    [c] = run([comp()], support=FakeSupport(None))
+    assert c.support_level == SupportLevel.unknown
+    assert c.end_of_support is None
+    assert c.lookup_status["support"] == "ok"
+
+
+def test_alias_matches_kev_but_id_alone_does_not():
+    vuln = FakeVuln([VulnRecord(id="GHSA-1", source="OSV", aliases=["CVE-2024-9"])])
+    [c] = run([comp()], vuln, FakeKev({"CVE-2024-9"}))
+    assert c.vulnerabilities[0].in_kev is True
+    [c] = run([comp()], vuln, FakeKev({"CVE-2024-8"}))
+    assert c.vulnerabilities[0].in_kev is False
+
+
+def test_kev_failure_marks_failed_but_keeps_osv_results():
+    vuln = FakeVuln([VulnRecord(id="CVE-1", source="OSV"), VulnRecord(id="CVE-2", source="OSV")])
+    kev = FakeKev(fail=True)
+    [c] = run([comp()], vuln, kev)
+    assert c.lookup_status["vuln"] == "failed"
+    assert [v.id for v in c.vulnerabilities] == ["CVE-1", "CVE-2"]
+    assert kev.calls == ["CVE-1"]  # a failed feed is not retried for every vulnerability
+
+
+def test_nonconforming_vuln_ids_dropped_and_flagged():
+    vuln = FakeVuln([VulnRecord(id="CVE-1", source="OSV", aliases=["bad id!", "<script>"]),
+                     VulnRecord(id="x" * 65, source="OSV")])
+    [c] = run([comp()], vuln)
+    assert [v.id for v in c.vulnerabilities] == ["CVE-1"]
+    flag = c.unknown_fields["vuln_ids_dropped"]
+    assert flag.reason == Reason.unknown
+    assert flag.justification.startswith("3 vulnerability identifier(s)")
+    assert "script" not in flag.justification
+
+
+def test_no_purl_component_not_run_with_flag():
+    vuln = FakeVuln()
+    [c] = run([comp(identifiers=["cpe:2.3:a:x:y:1:*:*:*:*:*:*:*"])], vuln)
+    assert c.lookup_status["vuln"] == "not_run"
+    assert c.unknown_fields["vuln_lookup"] == UnknownInfo(
+        reason=Reason.unknown,
+        justification="no package identifier available for vulnerability lookup")
+    assert vuln.calls == []
+    assert c.lookup_status["support"] == "ok"  # name-based support lookup still runs
+
+
+def test_idempotent_and_no_duplicate_vulns():
+    vuln = FakeVuln([VulnRecord(id="CVE-1", source="OSV")])
+    first = run([comp()], vuln)
+    second = run(first, vuln)
+    assert second == first
+    assert len(vuln.calls) == 1  # status "ok" is not looked up again
+
+
+def test_rerun_after_failure_dedupes_and_keeps_rationale():
+    existing = Vulnerability(id="CVE-1", source="OSV", in_kev=False, looked_up_on=date(2026, 1, 1),
+                             customer_rationale="not reachable")
+    c = comp(vulnerabilities=[existing], lookup_status={"vuln": "failed", "support": "ok"})
+    [out] = run([c], FakeVuln([VulnRecord(id="CVE-1", source="OSV"),
+                               VulnRecord(id="CVE-2", source="OSV")]))
+    assert [v.id for v in out.vulnerabilities] == ["CVE-1", "CVE-2"]
+    assert out.vulnerabilities[0].customer_rationale == "not reachable"
+    assert out.vulnerabilities[0].looked_up_on == TODAY
+    assert out.lookup_status["vuln"] == "ok"
+
+
+def test_inputs_not_mutated_and_order_kept():
+    inputs = [comp(name="a"), comp(name="b", version="unknown")]
+    before = [c.model_copy(deep=True) for c in inputs]
+    out = run(inputs, FakeVuln([VulnRecord(id="CVE-1", source="OSV")]))
+    assert inputs == before
+    assert [c.name for c in out] == ["a", "b"]
+    assert out[0] is not inputs[0]
+
+
+# ------------------------------------------------------------ http helpers
+
+def client_for(cls, handler, **kw):
+    return cls(transport=httpx.MockTransport(handler), **kw)
+
+
+def json_response(payload, status=200):
+    return httpx.Response(status, json=payload)
+
+
+# ------------------------------------------------------------------- OSV
+
+def test_osv_request_privacy_and_parse():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return json_response({"vulns": [{"id": "GHSA-1", "aliases": ["CVE-1"], "summary": "secret text"}]})
+
+    records = client_for(OsvClient, handler).lookup(PURL, "2.0.0")
+    assert records == [VulnRecord(id="GHSA-1", source="OSV", aliases=["CVE-1"])]
+    [req] = seen
+    assert str(req.url) == "https://api.osv.dev/v1/query"
+    assert json.loads(req.content) == {"package": {"purl": PURL}, "version": "2.0.0"}
+    assert req.headers["user-agent"] == USER_AGENT == "fda-sbom-draft/0.1"
+
+
+def test_osv_omits_version_when_purl_has_one():
+    seen = []
+    client_for(OsvClient, lambda r: seen.append(r) or json_response({})).lookup(
+        "pkg:npm/%40a/b@1.2.3?arch=x", "1.2.3")
+    assert json.loads(seen[0].content) == {"package": {"purl": "pkg:npm/%40a/b@1.2.3?arch=x"}}
+
+
+def test_osv_empty_object_is_zero_vulns():
+    assert client_for(OsvClient, lambda r: json_response({})).lookup(PURL, "1") == []
+
+
+def _raise_timeout(request):
+    raise httpx.ReadTimeout("slow", request=request)
+
+
+@pytest.mark.parametrize("handler", [
+    _raise_timeout,
+    lambda r: httpx.Response(500),
+    lambda r: httpx.Response(404),
+    lambda r: httpx.Response(200, content=b"{not json"),
+    lambda r: json_response([1, 2]),
+    lambda r: json_response({"vulns": "x"}),
+    lambda r: json_response({"vulns": [{"id": 5}]}),
+    lambda r: json_response({"vulns": [], "next_page_token": "t"}),
+    lambda r: httpx.Response(200, content=b"{" + b" " * (MAX_RESPONSE_BYTES + 1) + b"}"),
+    lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"}),
+])
+def test_osv_failure_modes_raise_lookup_failed(handler):
+    with pytest.raises(LookupFailed) as exc:
+        client_for(OsvClient, handler).lookup(PURL, "2.0.0")
+    assert "http" not in str(exc.value) and PURL not in str(exc.value)
+
+
+# ------------------------------------------------------------------- KEV
+
+KEV_BODY = {"vulnerabilities": [{"cveID": "CVE-2024-1"}, {"cveID": "bad id"}, {"x": 1}, "junk"]}
+
+
+def test_kev_lookup_and_request_shape():
+    seen = []
+    kev = client_for(CisaKevClient, lambda r: seen.append(r) or json_response(KEV_BODY))
+    assert kev.is_known_exploited("CVE-2024-1") is True
+    assert kev.is_known_exploited("cve-2024-1") is True
+    assert kev.is_known_exploited("CVE-2024-2") is False
+    assert kev.is_known_exploited("bad id") is False
+    assert seen[0].url.host == "www.cisa.gov" and seen[0].content == b""
+    assert seen[0].headers["user-agent"] == USER_AGENT
+
+
+def test_kev_cached_for_24_hours():
+    now = [datetime(2026, 11, 23, tzinfo=timezone.utc)]
+    seen = []
+    kev = client_for(CisaKevClient, lambda r: seen.append(r) or json_response(KEV_BODY),
+                     clock=lambda: now[0])
+    kev.is_known_exploited("CVE-2024-1")
+    now[0] += timedelta(hours=23, minutes=59)
+    kev.is_known_exploited("CVE-2024-1")
+    assert len(seen) == 1
+    now[0] += timedelta(minutes=2)
+    kev.is_known_exploited("CVE-2024-1")
+    assert len(seen) == 2
+
+
+def test_kev_failure_is_not_cached():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(500) if len(calls) == 1 else json_response(KEV_BODY)
+
+    kev = client_for(CisaKevClient, handler)
+    with pytest.raises(LookupFailed):
+        kev.is_known_exploited("CVE-2024-1")
+    assert kev.is_known_exploited("CVE-2024-1") is True
+
+
+@pytest.mark.parametrize("handler", [
+    _raise_timeout,
+    lambda r: httpx.Response(503),
+    lambda r: httpx.Response(200, content=b"<html>"),
+    lambda r: json_response({"vulnerabilities": {}}),
+    lambda r: json_response([]),
+    lambda r: httpx.Response(200, content=b"[" + b" " * (MAX_RESPONSE_BYTES + 1) + b"]"),
+    lambda r: httpx.Response(301, headers={"location": "https://evil.example/"}),
+])
+def test_kev_failure_modes_raise_lookup_failed(handler):
+    with pytest.raises(LookupFailed):
+        client_for(CisaKevClient, handler).is_known_exploited("CVE-2024-1")
+
+
+# ------------------------------------------------------------ endoflife.date
+
+CLOCK = lambda: datetime(2026, 11, 23, tzinfo=timezone.utc)  # noqa: E731
+
+
+def eol_client(cycles, status=200):
+    return client_for(EndOfLifeClient, lambda r: json_response(cycles, status), clock=CLOCK)
+
+
+def test_eol_request_sends_only_product_slug():
+    seen = []
+    client_for(EndOfLifeClient, lambda r: seen.append(r) or json_response([]), clock=CLOCK).lookup(
+        "Node JS", "20.1.0")
+    assert str(seen[0].url) == "https://endoflife.date/api/node-js.json"
+    assert seen[0].content == b"" and seen[0].headers["user-agent"] == USER_AGENT
+
+
+@pytest.mark.parametrize("eol, level, end", [
+    ("2020-01-01", SupportLevel.no_longer_maintained, date(2020, 1, 1)),
+    ("2026-11-23", SupportLevel.no_longer_maintained, date(2026, 11, 23)),
+    ("2030-06-30", SupportLevel.actively_maintained, date(2030, 6, 30)),
+    (False, SupportLevel.actively_maintained, None),
+    (True, SupportLevel.no_longer_maintained, None),
+])
+def test_eol_mapping(eol, level, end):
+    info = eol_client([{"cycle": "10.4", "eol": eol}]).lookup("mariadb", "10.4.3")
+    assert info == SupportInfo(level=level, end_of_support=end)
+
+
+def test_eol_longest_prefix_cycle_wins():
+    cycles = [{"cycle": "10", "eol": "2030-01-01"}, {"cycle": "10.4", "eol": "2020-01-01"}]
+    assert eol_client(cycles).lookup("x", "10.4.3").end_of_support == date(2020, 1, 1)
+
+
+def test_eol_cycle_must_match_on_a_version_boundary():
+    assert eol_client([{"cycle": "1", "eol": False}]).lookup("x", "10.0") is None
+    assert eol_client([{"cycle": "1", "eol": False}]).lookup("x", "v1.2").level == \
+        SupportLevel.actively_maintained
+
+
+def test_eol_no_cycle_match_is_none_not_failure():
+    assert eol_client([{"cycle": "9", "eol": False}]).lookup("x", "10.4.3") is None
+
+
+def test_eol_invalid_date_is_none():
+    assert eol_client([{"cycle": "1", "eol": "2020-13-45"}]).lookup("x", "1.0") is None
+    assert eol_client([{"cycle": "1", "eol": "soon"}]).lookup("x", "1.0") is None
+
+
+def test_eol_unknown_product_404_is_none_not_failure():
+    assert eol_client({}, status=404).lookup("somelib", "1.0") is None
+
+
+def test_eol_unusable_name_makes_no_request():
+    def boom(request):
+        raise AssertionError("request made")
+
+    assert client_for(EndOfLifeClient, boom, clock=CLOCK).lookup("@scope/pkg ../x", "1.0") is None
+
+
+@pytest.mark.parametrize("handler", [
+    _raise_timeout,
+    lambda r: httpx.Response(500),
+    lambda r: httpx.Response(200, content=b"nope"),
+    lambda r: json_response({"cycle": "1"}),
+    lambda r: json_response(["x"]),
+    lambda r: httpx.Response(200, content=b"[" + b" " * (MAX_RESPONSE_BYTES + 1) + b"]"),
+    lambda r: httpx.Response(302, headers={"location": "https://evil.example/"}),
+])
+def test_eol_failure_modes_raise_lookup_failed(handler):
+    with pytest.raises(LookupFailed):
+        client_for(EndOfLifeClient, handler, clock=CLOCK).lookup("python", "3.9.1")
