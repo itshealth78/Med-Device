@@ -1,0 +1,307 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.inputs.manifests import parse_manifest
+from fda_sbom.model import Confidence, Origin, Reason
+from fda_sbom.normalize import identity_key
+
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "manifests"
+
+
+def _by_name(components):
+    return {c.name: c for c in components}
+
+
+def _write(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _req(tmp_path, text):
+    return parse_manifest(_write(tmp_path, "requirements.txt", text))
+
+
+def _lock(tmp_path, doc):
+    return parse_manifest(_write(tmp_path, "package-lock.json", json.dumps(doc)))
+
+
+def _cargo(tmp_path, text):
+    return parse_manifest(_write(tmp_path, "Cargo.lock", text))
+
+
+def _assert_flagged_placeholder(comps, name):
+    assert len(comps) == 1
+    assert comps[0].name == name
+    info = comps[0].unknown_fields["name"]
+    assert info.reason == Reason.unknown
+    assert info.justification == "malformed entry in source"
+
+
+# requirements.txt
+
+def test_requirements_pinned_and_unpinned():
+    c = _by_name(parse_manifest(FIXTURES / "requirements.txt"))
+    assert set(c) == {"requests", "flask", "Django"}
+    assert c["requests"].version == "2.31.0"
+    assert "version" not in c["requests"].unknown_fields
+    assert c["flask"].version == "unknown"
+
+
+def test_requirements_pinned_component_metadata():
+    requests = _by_name(parse_manifest(FIXTURES / "requirements.txt"))["requests"]
+    assert requests.identifiers == ["pkg:pypi/requests@2.31.0"]
+    assert requests.origin == Origin.open_source
+    prov = requests.provenance[0]
+    assert (prov.source, prov.detail, prov.confidence) == (
+        "manifest", "requirements.txt", Confidence.parsed)
+
+
+def test_requirements_bare_name_is_flagged_unknown_version():
+    flask = _by_name(parse_manifest(FIXTURES / "requirements.txt"))["flask"]
+    info = flask.unknown_fields["version"]
+    assert info.reason == Reason.unknown
+    assert "no version specified" in info.justification
+    assert flask.identifiers == ["pkg:pypi/flask"]
+
+
+def test_requirements_range_is_not_stored_as_version():
+    django = _by_name(parse_manifest(FIXTURES / "requirements.txt"))["Django"]
+    assert django.version == "unknown"
+    assert ">=4.2,<5" in django.unknown_fields["version"].justification
+
+
+def test_requirements_wildcard_pin_is_a_range(tmp_path):
+    (c,) = _req(tmp_path, "numpy==1.*\n")
+    assert c.version == "unknown"
+    assert "==1.*" in c.unknown_fields["version"].justification
+
+
+def test_requirements_comments_blanks_and_includes_ignored(tmp_path):
+    comps = _req(tmp_path, "# top\n\n-r base.txt\n--index-url https://x.example\n"
+                           "a==1.0  # trailing\n")
+    assert [c.name for c in comps] == ["a"]
+
+
+def test_requirements_extras_markers_and_hashes_stripped(tmp_path):
+    (c,) = _req(tmp_path, 'pkg[extra]==1.0 ; python_version > "3" --hash=sha256:ab\n')
+    assert (c.name, c.version) == ("pkg", "1.0")
+
+
+def test_requirements_continuation_lines_joined(tmp_path):
+    (c,) = _req(tmp_path, "pkg==1.0 \\\n    --hash=sha256:ab\n")
+    assert (c.name, c.version) == ("pkg", "1.0")
+
+
+def test_requirements_pypi_purl_name_normalized(tmp_path):
+    (c,) = _req(tmp_path, "Flask_Cors==4.0.0\n")
+    assert c.name == "Flask_Cors"
+    assert c.identifiers == ["pkg:pypi/flask-cors@4.0.0"]
+
+
+def test_requirements_malformed_line_becomes_flagged_placeholder(tmp_path):
+    comps = _req(tmp_path, "a==1.0\n???\n")
+    assert [c.name for c in comps] == ["a", "unnamed-requirements-1"]
+    assert comps[1].unknown_fields["name"].justification == "malformed entry in source"
+    assert comps[1].identifiers == []
+
+
+def test_requirements_url_line_becomes_flagged_placeholder(tmp_path):
+    _assert_flagged_placeholder(_req(tmp_path, "git+https://example.com/x.git\n"),
+                                "unnamed-requirements-0")
+
+
+def test_requirements_editable_install_becomes_flagged_placeholder(tmp_path):
+    _assert_flagged_placeholder(_req(tmp_path, "-e ./local\n"), "unnamed-requirements-0")
+
+
+def test_requirements_producer_flagged_unknown(tmp_path):
+    (c,) = _req(tmp_path, "a==1.0\n")
+    assert c.producer is None
+    assert c.unknown_fields["producer"].reason == Reason.unknown
+
+
+def test_requirements_non_utf8_raises(tmp_path):
+    path = tmp_path / "requirements.txt"
+    path.write_bytes(b"a==1.0\n\xff\xfe")
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(path)
+
+
+def test_requirements_binary_content_raises(tmp_path):
+    path = tmp_path / "requirements.txt"
+    path.write_bytes(b"a==1.0\x00\x01")
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(path)
+
+
+# package-lock.json
+
+def test_package_lock_includes_transitive():
+    c = _by_name(parse_manifest(FIXTURES / "package-lock.json"))
+    assert set(c) == {"express", "body-parser", "@scope/util", "qs"}
+    assert c["body-parser"].version == "1.20.1"
+    assert c["qs"].identifiers == ["pkg:npm/qs@6.11.0"]
+
+
+def test_package_lock_root_project_is_not_a_component():
+    assert "device-ui" not in _by_name(parse_manifest(FIXTURES / "package-lock.json"))
+
+
+def test_package_lock_depends_on_resolves_declared_dependencies():
+    c = _by_name(parse_manifest(FIXTURES / "package-lock.json"))
+    assert c["express"].depends_on == [identity_key("body-parser", None, ["pkg:npm/body-parser"])]
+
+
+def test_package_lock_scoped_name_purl_encodes_at_sign():
+    c = _by_name(parse_manifest(FIXTURES / "package-lock.json"))
+    assert c["@scope/util"].identifiers == ["pkg:npm/%40scope/util@2.0.0"]
+
+
+def test_package_lock_metadata():
+    c = _by_name(parse_manifest(FIXTURES / "package-lock.json"))["express"]
+    assert c.origin == Origin.open_source
+    prov = c.provenance[0]
+    assert (prov.source, prov.detail, prov.confidence) == (
+        "manifest", "package-lock.json", Confidence.parsed)
+
+
+def test_package_lock_v1_nested_dependencies_flattened(tmp_path):
+    comps = _lock(tmp_path, {"lockfileVersion": 1, "dependencies": {
+        "a": {"version": "1.0.0", "requires": {"b": "^2"},
+              "dependencies": {"b": {"version": "2.1.0"}}}}})
+    c = _by_name(comps)
+    assert set(c) == {"a", "b"}
+    assert c["a"].depends_on == [identity_key("b", None, ["pkg:npm/b"])]
+
+
+def test_package_lock_missing_version_flagged(tmp_path):
+    (c,) = _lock(tmp_path, {"lockfileVersion": 3, "packages": {"node_modules/a": {}}})
+    assert c.version == "unknown"
+    assert c.unknown_fields["version"].reason == Reason.unknown
+
+
+def test_package_lock_package_without_name_becomes_flagged_placeholder(tmp_path):
+    comps = _lock(tmp_path, {"lockfileVersion": 3, "packages": {"vendor/x": {"version": "1"}}})
+    _assert_flagged_placeholder(comps, "unnamed-package-lock-0")
+    assert comps[0].version == "1"
+
+
+def test_package_lock_non_object_package_becomes_flagged_placeholder(tmp_path):
+    comps = _lock(tmp_path, {"lockfileVersion": 3, "packages": {"node_modules/a": "nope"}})
+    assert len(comps) == 1
+    assert comps[0].unknown_fields["name"].justification == "malformed entry in source"
+
+
+def test_package_lock_wrong_shaped_packages_yields_one_placeholder(tmp_path):
+    _assert_flagged_placeholder(_lock(tmp_path, {"lockfileVersion": 3, "packages": "nope"}),
+                                "unnamed-package-lock-0")
+
+
+def test_package_lock_wrong_shaped_v1_dependencies_yields_one_placeholder(tmp_path):
+    _assert_flagged_placeholder(_lock(tmp_path, {"lockfileVersion": 1, "dependencies": []}),
+                                "unnamed-package-lock-0")
+
+
+def test_package_lock_without_packages_is_empty(tmp_path):
+    assert _lock(tmp_path, {"lockfileVersion": 3}) == []
+
+
+def test_package_lock_not_a_lockfile_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        _lock(tmp_path, {"hello": "world"})
+
+
+def test_package_lock_top_level_array_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        _lock(tmp_path, [1, 2])
+
+
+def test_package_lock_invalid_json_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(_write(tmp_path, "package-lock.json", "{nope"))
+
+
+def test_package_lock_hostile_nesting_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(_write(tmp_path, "package-lock.json", "[" * 200000))
+
+
+# Cargo.lock
+
+def test_cargo_lock_parsed():
+    c = _by_name(parse_manifest(FIXTURES / "Cargo.lock"))
+    assert set(c) == {"serde", "serde_derive"}
+    assert c["serde"].version == "1.0.190"
+    assert c["serde"].identifiers == ["pkg:cargo/serde@1.0.190"]
+    assert c["serde"].origin == Origin.open_source
+    prov = c["serde"].provenance[0]
+    assert (prov.source, prov.detail, prov.confidence) == (
+        "manifest", "Cargo.lock", Confidence.parsed)
+
+
+def test_cargo_lock_depends_on_resolves_dependency_names():
+    c = _by_name(parse_manifest(FIXTURES / "Cargo.lock"))
+    assert c["serde"].depends_on == [identity_key("serde_derive", None, ["pkg:cargo/serde_derive"])]
+
+
+def test_cargo_lock_dependency_with_version_suffix_resolved(tmp_path):
+    comps = _cargo(tmp_path, '[[package]]\nname = "a"\nversion = "1"\n'
+                             'dependencies = ["b 2.0.0 (registry+x)"]\n'
+                             '[[package]]\nname = "b"\nversion = "2.0.0"\n')
+    assert _by_name(comps)["a"].depends_on == [identity_key("b", None, ["pkg:cargo/b"])]
+
+
+def test_cargo_lock_package_without_name_becomes_flagged_placeholder(tmp_path):
+    _assert_flagged_placeholder(_cargo(tmp_path, '[[package]]\nversion = "1"\n'),
+                                "unnamed-cargo-0")
+
+
+def test_cargo_lock_missing_version_flagged(tmp_path):
+    (c,) = _cargo(tmp_path, '[[package]]\nname = "a"\n')
+    assert c.version == "unknown"
+    assert c.unknown_fields["version"].reason == Reason.unknown
+
+
+def test_cargo_lock_wrong_shaped_package_yields_one_placeholder(tmp_path):
+    _assert_flagged_placeholder(_cargo(tmp_path, 'version = 3\npackage = "nope"\n'),
+                                "unnamed-cargo-0")
+
+
+def test_cargo_lock_non_table_package_entry_becomes_flagged_placeholder(tmp_path):
+    _assert_flagged_placeholder(_cargo(tmp_path, "version = 3\npackage = [1]\n"),
+                                "unnamed-cargo-0")
+
+
+def test_cargo_lock_without_packages_is_empty(tmp_path):
+    assert _cargo(tmp_path, "version = 3\n") == []
+
+
+def test_cargo_lock_not_a_lockfile_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        _cargo(tmp_path, 'hello = "world"\n')
+
+
+def test_cargo_lock_invalid_toml_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        _cargo(tmp_path, "[[package\n")
+
+
+# dispatch
+
+def test_unknown_manifest_name_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(_write(tmp_path, "pom.xml", "<project/>"))
+
+
+def test_missing_file_raises(tmp_path):
+    with pytest.raises(UnsupportedFormat):
+        parse_manifest(tmp_path / "requirements.txt")
+
+
+@pytest.mark.parametrize("name", ["requirements.txt", "package-lock.json", "Cargo.lock"])
+def test_empty_file_returns_empty_list(tmp_path, name):
+    assert parse_manifest(_write(tmp_path, name, "")) == []

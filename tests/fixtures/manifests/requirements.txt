@@ -1,0 +1,6 @@
+# runtime dependencies
+-r base.txt
+requests==2.31.0
+flask
+
+Django>=4.2,<5

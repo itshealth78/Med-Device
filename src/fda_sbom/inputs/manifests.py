@@ -1,0 +1,205 @@
+import json
+import re
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, UnknownInfo
+from fda_sbom.normalize import identity_key
+
+SOURCE = "manifest"
+MALFORMED = "malformed entry in source"
+
+# a component with its declared dependency names, resolved once all are known
+_Parsed = tuple[Component, list[str]]
+
+
+def parse_manifest(path: Path) -> list[Component]:
+    """Parse a dependency manifest or lockfile, dispatching on the file name.
+    The file is untrusted: it is only read as data. Only an unrecognized name or
+    a file that is not that manifest type raises UnsupportedFormat; a malformed
+    entry inside one becomes a flagged placeholder, never a whole-file rejection."""
+    path = Path(path)
+    parsers = {
+        "requirements.txt": _parse_requirements,
+        "package-lock.json": _parse_package_lock,
+        "Cargo.lock": _parse_cargo_lock,
+    }
+    parser = parsers.get(path.name)
+    if parser is None:
+        raise UnsupportedFormat(f"{path.name}: not a supported manifest or lockfile name")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnsupportedFormat(f"{path.name}: not readable text ({type(e).__name__})") from e
+    if not text.strip():
+        return []
+    parsed = parser(text, path.name)
+    keys = {identity_key(c.name, None, c.identifiers) for c, _ in parsed}
+    for comp, dep_names in parsed:
+        targets = [k for k in (_dep_key(parser, n) for n in dep_names) if k in keys]
+        comp.depends_on = list(dict.fromkeys(targets))
+    return [c for c, _ in parsed]
+
+
+def _purl(ecosystem: str, name: str, version: str | None) -> str:
+    if ecosystem == "pypi":
+        name = re.sub(r"[-_.]+", "-", name.lower())
+    purl = f"pkg:{ecosystem}/{quote(name, safe='/')}"
+    return f"{purl}@{quote(version, safe='')}" if version else purl
+
+
+def _dep_key(parser, name: str) -> str:
+    ecosystem = "npm" if parser is _parse_package_lock else "cargo"
+    return identity_key(name, None, [_purl(ecosystem, name, None)])
+
+
+def _placeholder(detail: str, index: int) -> str:
+    stem = re.sub(r"[^a-z0-9]+", "-", Path(detail).stem.lower()).strip("-")
+    return f"unnamed-{stem}-{index}"
+
+
+def _str(value: object) -> str | None:
+    # wrong-shaped values are treated as absent
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _build(ecosystem: str, name: object, version: str | None, version_note: str,
+           detail: str, index: int, malformed: bool = False) -> Component:
+    unknown: dict[str, UnknownInfo] = {}
+    name_s = _str(name)
+    if name_s is None:
+        unknown["name"] = UnknownInfo(reason=Reason.unknown, justification=MALFORMED)
+    if version is None:
+        unknown["version"] = UnknownInfo(reason=Reason.unknown, justification=version_note)
+    unknown["producer"] = UnknownInfo(
+        reason=Reason.unknown, justification="supplier not stated in the manifest")
+    return Component(
+        name=name_s or _placeholder(detail, index),
+        version=version or "unknown",
+        identifiers=[_purl(ecosystem, name_s, version)] if name_s else [],
+        origin=Origin.open_source,
+        provenance=[Provenance(source=SOURCE, detail=detail, confidence=Confidence.parsed)],
+        unknown_fields=unknown,
+    )
+
+
+def _flagged(ecosystem: str, detail: str, index: int, version: str | None = None) -> Component:
+    # an entry or container that could not be read as a package
+    return _build(ecosystem, None, version, "version not stated in the source", detail, index)
+
+
+# requirements.txt
+
+_OPTION = re.compile(
+    r"^(-r|-c|-i|-f|--(requirement|constraint|index-url|extra-index-url|find-links|"
+    r"trusted-host|no-index|no-binary|only-binary|prefer-binary|pre|require-hashes|"
+    r"use-feature))\b")
+_REQUIREMENT = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)$")
+_PIN = re.compile(r"^==\s*([A-Za-z0-9][^\s,*]*)$")
+
+
+def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
+    if "\x00" in text:
+        raise UnsupportedFormat(f"{detail}: binary content, not a requirements file")
+    out: list[_Parsed] = []
+    for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if not line or _OPTION.match(line):
+            continue  # blanks, comments and pip options such as -r are not components
+        line = re.split(r"\s+--|;", line, maxsplit=1)[0].strip()  # --hash options, markers
+        match = _REQUIREMENT.match(line)
+        rest = match.group(2) if match else ""
+        if match is None or (rest and rest[0] not in "<>=!~@"):
+            out.append((_flagged("pypi", detail, len(out)), []))
+            continue
+        pin = _PIN.match(rest)
+        note = f"version not pinned in manifest (specifier: {rest})" if rest else (
+            "version not pinned in manifest (no version specified)")
+        out.append((_build("pypi", match.group(1), pin.group(1) if pin else None,
+                           note, detail, len(out)), []))
+    return out
+
+
+# package-lock.json
+
+def _npm_name(key: str, entry: dict) -> str | None:
+    name = _str(entry.get("name"))
+    if name:
+        return name
+    marker = "node_modules/"
+    return key.rpartition(marker)[2] or None if marker in key else None
+
+
+def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        raise UnsupportedFormat(f"{detail}: not readable JSON ({type(e).__name__})") from e
+    if not isinstance(doc, dict) or not ({"lockfileVersion", "packages", "dependencies"} & doc.keys()):
+        raise UnsupportedFormat(f"{detail}: not an npm package-lock document")
+    out: list[_Parsed] = []
+
+    def add(name: object, entry: object, dep_names: object) -> None:
+        if not isinstance(entry, dict):
+            out.append((_flagged("npm", detail, len(out)), []))
+            return
+        version = entry.get("version")
+        version = version.strip() or None if isinstance(version, str) else None
+        names = list(dep_names) if isinstance(dep_names, dict) else []
+        out.append((_build("npm", name, version, "version not stated in the lockfile",
+                           detail, len(out)), names))
+
+    if "packages" in doc:
+        packages = doc["packages"]
+        if not isinstance(packages, dict):
+            return [(_flagged("npm", detail, 0), [])]
+        for key, entry in packages.items():
+            if key == "":
+                continue  # the project itself, not a dependency
+            name = _npm_name(key, entry) if isinstance(entry, dict) else None
+            add(name, entry, entry.get("dependencies") if isinstance(entry, dict) else None)
+    elif "dependencies" in doc:
+        # lockfile v1: packages nest under "dependencies"; "requires" lists the deps.
+        # Iterative walk so nesting depth cannot exhaust the stack.
+        if not isinstance(doc["dependencies"], dict):
+            return [(_flagged("npm", detail, 0), [])]
+        stack = list(reversed(doc["dependencies"].items()))
+        while stack:
+            name, entry = stack.pop()
+            add(name, entry, entry.get("requires") if isinstance(entry, dict) else None)
+            nested = entry.get("dependencies") if isinstance(entry, dict) else None
+            if isinstance(nested, dict):
+                stack.extend(reversed(nested.items()))
+            elif nested is not None:
+                out.append((_flagged("npm", detail, len(out)), []))
+    return out
+
+
+# Cargo.lock
+
+def _parse_cargo_lock(text: str, detail: str) -> list[_Parsed]:
+    try:
+        doc = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, RecursionError) as e:
+        raise UnsupportedFormat(f"{detail}: not readable TOML ({type(e).__name__})") from e
+    if not ({"package", "version"} & doc.keys()):
+        raise UnsupportedFormat(f"{detail}: not a Cargo.lock document")
+    packages = doc.get("package", [])
+    if not isinstance(packages, list):
+        return [(_flagged("cargo", detail, 0), [])]
+    out: list[_Parsed] = []
+    for entry in packages:
+        if not isinstance(entry, dict):
+            out.append((_flagged("cargo", detail, len(out)), []))
+            continue
+        version = _str(entry.get("version"))
+        # entries read "name", "name version" or "name version (source)"
+        raw_deps = entry.get("dependencies")
+        deps = [d.split()[0] for d in raw_deps if isinstance(d, str) and d.strip()] \
+            if isinstance(raw_deps, list) else []
+        out.append((_build("cargo", entry.get("name"), version,
+                           "version not stated in the lockfile", detail, len(out)), deps))
+    return out
