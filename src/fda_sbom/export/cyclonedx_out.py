@@ -12,6 +12,7 @@ from fda_sbom.export._common import (
     slug,
     split_identifiers,
     utc_iso,
+    vuln_coverage,
 )
 from fda_sbom.gaps import Gap, summarize
 from fda_sbom.inputs.sanitize import scrub
@@ -24,6 +25,9 @@ REDACTED_NOTE = ("contained credential-shaped text or exceeded the length limit;
                  "value altered")
 VULN_NOTE = ("Components listed as not covered were NOT assessed for known vulnerabilities; "
              "absence of vulnerability entries for them does not mean none exist.")
+VULN_PARTLY_NOTE = ("Components listed as partly covered were only partly assessed (the package "
+                    "identifier named a different version than the component, or some "
+                    "vulnerability identifiers were dropped as malformed).")
 DRAFT_NOTICE = "drafting aid: the manufacturer reviews, owns, and submits this document"
 
 # Provenance source -> CycloneDX lifecycle phase (SBOM Generation Context).
@@ -94,8 +98,9 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
     device, device_altered = scrub(doc.device_name)
     author, author_altered = scrub(doc.author)
     build, build_altered = clean_build_version(doc)
-    not_covered = [ref for c, ref in zip(doc.components, refs)
-                   if c.lookup_status.get("vuln") != "ok"]
+    coverage = [vuln_coverage(c) for c in doc.components]
+    not_covered = [r for r, k in zip(refs, coverage) if k == "not covered"]
+    partly = [r for r, k in zip(refs, coverage) if k == "partly covered"]
     properties = [
         _prop("fda:generation_context", ",".join(sources)),
         _prop("fda:author_signature", "not signed"),
@@ -107,12 +112,18 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
         _prop("fda:completeness.with_gaps", done.with_gaps),
         _prop("fda:completeness.gap_count", done.gap_count),
         _prop("fda:completeness.duplicate_ids", done.duplicate_ids),
-        _prop("fda:vuln_assessment.complete", "false" if not_covered else "true"),
+        _prop("fda:vuln_assessment.complete", "false" if not_covered or partly else "true"),
         _prop("fda:vuln_assessment.not_covered", len(not_covered)),
     ]
     properties.extend(_prop("fda:vuln_assessment.not_covered_ref", r) for r in not_covered)
-    if not_covered:
-        properties.append(_prop("fda:vuln_assessment.note", VULN_NOTE))
+    if partly:
+        properties.append(_prop("fda:vuln_assessment.partly_covered", len(partly)))
+        properties.extend(_prop("fda:vuln_assessment.partly_covered_ref", r) for r in partly)
+    if not_covered or partly:
+        note = [VULN_NOTE] if not_covered else []
+        if partly:
+            note.append(VULN_PARTLY_NOTE)
+        properties.append(_prop("fda:vuln_assessment.note", " ".join(note)))
     properties.append(_prop("fda:draft", DRAFT_NOTICE))
     if device_altered:
         properties.append(_prop("fda:unknown.device_name_redacted", REDACTED_NOTE))
@@ -146,6 +157,7 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
 
 def _component(c: Component, ref: str, id_to_ref: dict[str, str],
                gaps: list[Gap]) -> dict:
+    coverage = vuln_coverage(c)
     out: dict = {"type": "library", "bom-ref": ref, "name": c.name}
     props: list[dict] = []
     has_producer = c.producer is not None and bool(c.producer.strip())
@@ -198,6 +210,8 @@ def _component(c: Component, ref: str, id_to_ref: dict[str, str],
     props.extend(_prop("fda:unknown.depends_on", d) for d in c.depends_on
                  if d not in id_to_ref)
     props.extend(_prop("fda:gap", doc_gap_value(g.kind, g.field)) for g in gaps)
+    if coverage != "covered":  # no marker for covered: nothing reads "assessed, none found"
+        props.append(_prop("fda:vuln_assessment.state", coverage))
     out["properties"] = _unique(props)
     return out
 

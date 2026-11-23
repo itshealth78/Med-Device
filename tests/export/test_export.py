@@ -710,3 +710,109 @@ def test_credentials_in_build_version_are_scrubbed_in_both_formats():
     assert bom["metadata"]["component"]["version"] == prop(bom["metadata"], "fda:build_version")[0]
     assert spdx["packages"][0]["versionInfo"] == bom["metadata"]["component"]["version"]
     assert validate_cdx(bom) is None and spdx_messages(spdx) == []
+
+
+# ---- vulnerability coverage parity with report.py ---------------------------------
+
+STATUSES = {"ok": {"vuln": "ok"}, "failed": {"vuln": "failed"},
+            "not_run": {"vuln": "not_run"}, "missing": {}}
+FLAGS = {"none": [], "vuln_lookup": ["vuln_lookup"], "vuln_ids_dropped": ["vuln_ids_dropped"],
+         "both": ["vuln_lookup", "vuln_ids_dropped"]}
+CELLS = [(s, f, v) for s in STATUSES for f in FLAGS for v in ("1.0", "unknown")]
+
+
+def expected_state(status, flags, version):
+    if status != "ok" or version == "unknown":
+        return "not covered"
+    return "partly covered" if flags != "none" else "covered"
+
+
+def matrix_comp(status, flags, version, cid):
+    return comp(cid, name=cid, version=version,
+                lookup_status={"support": "ok", **STATUSES[status]},
+                unknown_fields={k: UnknownInfo(reason=Reason.unknown, justification="j")
+                                for k in FLAGS[flags]})
+
+
+@pytest.mark.parametrize("status,flags,version", CELLS)
+def test_vuln_coverage_matrix_cell(status, flags, version):
+    state = expected_state(status, flags, version)
+    bom, _ = export(make_doc([matrix_comp(status, flags, version, "a")]))
+    meta, a = bom["metadata"], bom["components"][0]
+    assert prop(meta, "fda:vuln_assessment.complete") == [
+        "true" if state == "covered" else "false"]
+    assert prop(meta, "fda:vuln_assessment.not_covered") == [
+        "1" if state == "not covered" else "0"]
+    assert prop(meta, "fda:vuln_assessment.not_covered_ref") == (
+        ["a"] if state == "not covered" else [])
+    assert prop(meta, "fda:vuln_assessment.partly_covered") == (
+        ["1"] if state == "partly covered" else [])
+    assert prop(meta, "fda:vuln_assessment.partly_covered_ref") == (
+        ["a"] if state == "partly covered" else [])
+    assert prop(a, "fda:vuln_assessment.state") == ([] if state == "covered" else [state])
+    assert (prop(meta, "fda:vuln_assessment.note") != []) == (state != "covered")
+
+
+def test_matrix_document_validates_and_spdx_comment_counts_incomplete_components():
+    comps = [matrix_comp(s, f, v, f"k{i}") for i, (s, f, v) in enumerate(CELLS)]
+    doc = make_doc(comps)
+    bom, _ = export(doc)
+    assert validate_cdx(bom) is None
+    incomplete = sum(expected_state(*cell) != "covered" for cell in CELLS)
+    d = to_spdx(doc)
+    assert d["comment"] == f"Vulnerability assessment is incomplete for {incomplete} component(s)."
+    assert spdx_messages(d) == []
+
+
+def test_all_covered_document_has_no_partial_markers_note_or_spdx_comment():
+    doc = make_doc([comp("a"), comp("b")])
+    bom, _ = export(doc)
+    meta = bom["metadata"]
+    assert prop(meta, "fda:vuln_assessment.complete") == ["true"]
+    assert prop(meta, "fda:vuln_assessment.note") == []
+    assert [n for n, _ in props(meta) if "partly_covered" in n] == []
+    assert all(prop(c, "fda:vuln_assessment.state") == [] for c in bom["components"])
+    assert "comment" not in to_spdx(doc)
+
+
+def test_mixed_document_counts_refs_and_two_sentence_note():
+    flag = {"vuln_ids_dropped": UnknownInfo(reason=Reason.unknown, justification="1")}
+    doc = make_doc([comp("a"), comp("b", lookup_status={"vuln": "failed"}),
+                    comp("c", unknown_fields=flag), comp("d", version="unknown"),
+                    comp("e", unknown_fields=flag)])
+    meta = export(doc)[0]["metadata"]
+    assert prop(meta, "fda:vuln_assessment.not_covered_ref") == ["b", "d"]
+    assert prop(meta, "fda:vuln_assessment.partly_covered") == ["2"]
+    assert prop(meta, "fda:vuln_assessment.partly_covered_ref") == ["c", "e"]
+    assert prop(meta, "fda:vuln_assessment.note") == [
+        "Components listed as not covered were NOT assessed for known vulnerabilities; "
+        "absence of vulnerability entries for them does not mean none exist. "
+        "Components listed as partly covered were only partly assessed (the package "
+        "identifier named a different version than the component, or some vulnerability "
+        "identifiers were dropped as malformed)."]
+
+
+def test_note_is_only_the_partly_sentence_when_nothing_is_not_covered():
+    flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="d")}
+    meta = export(make_doc([comp("a", unknown_fields=flag)]))[0]["metadata"]
+    assert prop(meta, "fda:vuln_assessment.note")[0].startswith(
+        "Components listed as partly covered were only partly assessed")
+    assert "NOT assessed" not in prop(meta, "fda:vuln_assessment.note")[0]
+
+
+def test_report_and_exporter_agree_on_not_covered_and_partly_covered_sets():
+    from fda_sbom.report import render_report
+    comps = [matrix_comp(s, f, v, f"k{i}") for i, (s, f, v) in enumerate(CELLS)]
+    doc = make_doc(comps)
+    gaps = analyze(doc, [], [], today=date(2026, 11, 23))
+    html = render_report(doc, gaps, summarize(doc, gaps))
+    warn = html[html.index('<div class="warn"'):]
+    warn = warn[:warn.index("</div>")]
+    listed = re.findall(r'<a href="#c\d+">(k\d+)</a> [^:]*: <span class="bad">([^<]*)</span>',
+                        warn)
+    report_not = {n for n, t in listed if not t.startswith("partly assessed")}
+    report_partly = {n for n, t in listed if t.startswith("partly assessed")}
+    meta = export(doc)[0]["metadata"]
+    assert report_not == set(prop(meta, "fda:vuln_assessment.not_covered_ref"))
+    assert report_partly == set(prop(meta, "fda:vuln_assessment.partly_covered_ref"))
+    assert report_not and report_partly

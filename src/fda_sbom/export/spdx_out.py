@@ -18,6 +18,7 @@ from fda_sbom.export._common import (
     slug,
     split_identifiers,
     utc_iso,
+    vuln_coverage,
 )
 from fda_sbom.gaps import Gap
 from fda_sbom.inputs.sanitize import scrub
@@ -159,7 +160,8 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
     author = one_line(scrub(doc.author)[0])
     if author:
         creators.append(f"Organization: {author}")
-    return {
+    incomplete = sum(vuln_coverage(c) != "covered" for c in doc.components)
+    doc_out = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
@@ -169,3 +171,6 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
         "packages": packages,
         "relationships": relationships,
     }
+    if incomplete:
+        doc_out["comment"] = f"Vulnerability assessment is incomplete for {incomplete} component(s)."
+    return doc_out

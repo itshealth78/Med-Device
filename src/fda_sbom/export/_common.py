@@ -177,6 +177,18 @@ def entry_points(targets: list[list[int]]) -> list[int]:
     return entries
 
 
+def vuln_coverage(c: Component) -> str:
+    """"not covered" | "partly covered" | "covered". The same rule as report.py
+    (_vuln_status and _partial_reasons); tests/export asserts the two agree. A
+    status other than ok, or an unknown version, is never covered; ok with a
+    vuln_lookup or vuln_ids_dropped flag is only partly covered."""
+    if c.lookup_status.get("vuln") != "ok" or c.version == "unknown":
+        return "not covered"
+    if "vuln_lookup" in c.unknown_fields or "vuln_ids_dropped" in c.unknown_fields:
+        return "partly covered"
+    return "covered"
+
+
 def doc_gap_value(kind: str, field: str, component_id: str | None = None) -> str:
     base = f"{kind}:{field}"
     return base if component_id is None else f"{base}@{component_id}"
