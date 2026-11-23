@@ -1063,6 +1063,7 @@ G = lambda: (b"g", _record(b"comment", b"c"))  # noqa: E731
     [L(b"a"), L(b"b")],
     [K(b"a"), K(b"b")],
     [K(b"a"), L(b"b")],
+    [X(b"a"), G()],  # pins the guard against a global header after a per-member one
 ])
 def test_more_than_one_per_member_header_is_refused(tmp_path, area, headers):
     archive = _seq(tmp_path / "a.tar", *headers)
@@ -1166,26 +1167,6 @@ def _eocd(entries: int, comment_len: int = 0) -> bytes:
     return struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, min(entries, 0xFFFF), min(entries, 0xFFFF), 0, 0, comment_len)
 
 
-def test_zip_declaring_too_many_entries_is_refused_before_the_directory_is_parsed(tmp_path, area, monkeypatch):
-    import struct
-    start = b"PK\x03\x04" + b"\0" * 26
-    zip64 = struct.pack("<4sQHHLLQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, 500_000, 500_000, 0, 0)
-    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(start), 1)
-    big = tmp_path / "zip64.zip"
-    big.write_bytes(start + zip64 + locator + _eocd(0xFFFF))
-    plain = tmp_path / "plain.zip"
-    plain.write_bytes(start + _eocd(60_001))
-
-    def boom(*a, **k):
-        raise AssertionError("ZipFile must not run")
-
-    monkeypatch.setattr(archive_module.zipfile, "ZipFile", boom)
-    for name, archive in (("zip64", big), ("plain", plain)):
-        with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
-            extract_archive(archive, area / name)
-        assert not (area / name).exists()
-
-
 def test_a_normal_zip_passes_the_entry_precheck(tmp_path, area):
     assert extract(tmp_path, area, "zip", [("file", "a.txt", b"x")]) == [Path("a.txt")]
 
@@ -1270,3 +1251,161 @@ def test_a_file_whose_path_is_already_an_implicit_directory_is_a_name_clash(tmp_
     archive = build(tmp_path / "a.tar", "tar", [("file", "a/b/c", b"1"), ("file", "a/b", b"2")])
     with pytest.raises(UnsafeArchive, match="archive member name rejected"):
         extract_archive(archive, area / "dest")
+
+
+# ------------------------------------------------------------------ Task 12a-c
+
+def _victim() -> bytes:
+    return _tar_header(b"visible.bin", b"0", 1536) + _pad(b"v" * 512) + _tar_header(b"HIDDEN.txt", b"0", 8) \
+        + _pad(b"hidden!!")
+
+
+@pytest.mark.parametrize("key", [b" size", b"\tsize", b"  size", b" GNU.sparse.realsize", b" path", b"\tpath"])
+def test_a_pax_key_with_leading_whitespace_is_refused(tmp_path, area, key):
+    archive = _seq(tmp_path / "a.tar", (b"x", _record(key, b"512")), member=_victim())
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+@pytest.mark.parametrize("kind", [b"x", b"g"])
+def test_records_hidden_in_the_block_padding_are_refused(tmp_path, area, kind):
+    payload = _record(b"comment", b"c")
+    padded = payload + _record(b"path", b"renamed.txt")  # tarfile applies it, GNU tar does not
+    padded += b"\0" * (512 - len(padded))
+    archive = _tar(tmp_path / "a.tar", _tar_header(b"hdr", kind, len(payload)) + padded,
+                   _tar_header(b"visible.txt", b"0", 1), _pad(b"x"), b"\0" * 1024, gz=False)
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_nul_padding_after_the_declared_size_is_still_fine(tmp_path, area):
+    archive = _seq(tmp_path / "a.tar", G(), X(b"renamed.txt"))
+    assert extract_archive(archive, area / "dest") == [Path("renamed.txt")]
+
+
+def test_a_regular_member_named_like_a_directory_is_refused(tmp_path, area):
+    archive = _tar(tmp_path / "a.tar", _tar_header(b"dir/", b"0", 5), _pad(b"hello"), b"\0" * 1024, gz=False)
+    with pytest.raises(UnsafeArchive, match="archive member type not allowed"):
+        extract_archive(archive, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_replay_read_without_a_size_returns_the_whole_buffer():
+    class Real:
+        def read(self, size=-1):
+            return b"REAL"
+
+    for size in (-1, None):
+        assert archive_module._Replay(b"abcdef", Real()).read(size) == b"abcdef"
+    replay = archive_module._Replay(b"abcdef", Real())
+    assert (replay.read(2), replay.read(-1), replay.read(3)) == (b"ab", b"cdef", b"REAL")
+
+
+# -- zip central directory
+
+def _zip_bytes(names, comment: bytes = b"", force_zip64: bool = False) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        for name in names:
+            if force_zip64:
+                with zf.open(name, "w", force_zip64=True) as f:
+                    f.write(b"x")
+            else:
+                zf.writestr(name, b"x")
+        zf.comment = comment
+    return buf.getvalue()
+
+
+def _patch_eocd_counts(data: bytes, count: int) -> bytes:
+    import struct
+    at = data.rfind(b"PK\x05\x06")
+    return data[:at + 8] + struct.pack("<HH", count, count) + data[at + 12:]
+
+
+def test_zipfile_private_end_record_api_still_has_the_layout_we_rely_on(tmp_path):
+    """The central directory walk uses zipfile._EndRecData and its _ECD_* indexes; fail loudly
+    if another Python changes them."""
+    data = _zip_bytes(["a", "b"], comment=b"hi")
+    rec = zipfile._EndRecData(io.BytesIO(data))
+    at = data.rfind(b"PK\x05\x06")
+    assert rec[zipfile._ECD_ENTRIES_TOTAL] == 2
+    assert rec[zipfile._ECD_LOCATION] == at
+    assert rec[zipfile._ECD_SIZE] == at - data.find(b"PK\x01\x02")
+    assert zipfile.stringCentralDir == b"PK\x01\x02"
+    assert zipfile.sizeCentralDir == 46
+
+
+def test_central_directory_larger_than_the_cap_is_refused_before_zipfile_runs(tmp_path, area, monkeypatch):
+    import time
+    import tracemalloc
+    path = tmp_path / "a.zip"
+    path.write_bytes(_patch_eocd_counts(_zip_bytes([f"f{i}" for i in range(60_001)]), 1))  # declares 1
+
+    def boom(*a, **k):
+        raise AssertionError("ZipFile must not run")
+
+    monkeypatch.setattr(archive_module.zipfile, "ZipFile", boom)
+    tracemalloc.start()
+    started = time.perf_counter()
+    with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+        extract_archive(path, area / "dest")
+    elapsed = time.perf_counter() - started
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert elapsed < 1 and peak < 100 * 1024 * 1024
+    assert not (area / "dest").exists()
+
+
+def test_a_500000_entry_central_directory_is_refused_fast(tmp_path, area):
+    import struct
+    import time
+    start = b"PK\x03\x04" + b"\0" * 26
+    entry = b"PK\x01\x02" + b"\0" * 24 + struct.pack("<HHH", 1, 0, 0) + b"\0" * 12 + b"a"
+    cd = entry * 500_000
+    eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), len(start), 0)
+    path = tmp_path / "many.zip"
+    path.write_bytes(start + cd + eocd)
+    started = time.perf_counter()
+    with pytest.raises(UnsafeArchive, match="archive limit exceeded"):
+        extract_archive(path, area / "dest")
+    assert time.perf_counter() - started < 1
+    assert not (area / "dest").exists()
+
+
+@pytest.mark.parametrize("declared", [0, 1])
+def test_eocd_count_that_disagrees_with_the_directory_is_refused(tmp_path, area, declared):
+    """Stated behaviour: refused (unreadable), not extracted with the wrong count."""
+    path = tmp_path / "a.zip"
+    path.write_bytes(_patch_eocd_counts(_zip_bytes(["a", "b", "c"]), declared))
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_a_bogus_zip64_locator_is_refused(tmp_path, area):
+    import struct
+    start = b"PK\x03\x04" + b"\0" * 26
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, 12345, 1)
+    eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    path = tmp_path / "a.zip"
+    path.write_bytes(start + locator + eocd)
+    with pytest.raises(UnsafeArchive):
+        extract_archive(path, area / "dest")
+    assert not (area / "dest").exists()
+
+
+def test_a_file_without_an_end_record_is_refused_closed(tmp_path, area):
+    path = tmp_path / "a.zip"
+    path.write_bytes(b"PK\x03\x04" + b"\0" * 100)
+    with pytest.raises(UnsafeArchive, match="archive unreadable or unsupported"):
+        extract_archive(path, area / "dest")
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"comment": b"an archive comment"}, {"force_zip64": True},
+                                    {"comment": b"c", "force_zip64": True}])
+def test_ordinary_zips_still_extract(tmp_path, area, kwargs):
+    path = tmp_path / "a.zip"
+    path.write_bytes(_zip_bytes(["a.txt", "d/b.txt"], **kwargs))
+    assert sorted(extract_archive(path, area / "dest")) == [Path("a.txt"), Path("d/b.txt")]

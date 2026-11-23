@@ -64,7 +64,10 @@ class _Replay:
 
     def read(self, size: int = -1) -> bytes:
         if self._buffered:
-            data, self._buffered = self._buffered[:size], self._buffered[size:]
+            if size is None or size < 0:  # "everything": the whole buffer, not buffered[:-1]
+                data, self._buffered = self._buffered, b""
+            else:
+                data, self._buffered = self._buffered[:size], self._buffered[size:]
             return data
         return self._real.read(size)
 
@@ -78,6 +81,10 @@ def _scan_pax(payload: bytes, size: int, is_global: bool) -> None:
     (size, GNU.sparse.*, which would silently truncate what is written) and, in a global
     header, path/linkpath (a global rename would apply to every member). Anything malformed
     is unreadable. Independent of how tarfile merges headers into pax_headers."""
+    # tarfile parses the whole block-padded payload and applies records placed after the
+    # declared size (up to the first NUL); GNU tar does not: they must not exist at all.
+    if payload[size:].strip(b"\0"):
+        raise UnsafeArchive(UNREADABLE)
     pos = 0
     while pos < size:
         space = payload.find(b" ", pos, min(pos + 8, size))
@@ -89,6 +96,9 @@ def _scan_pax(payload: bytes, size: int, is_global: bool) -> None:
             raise UnsafeArchive(UNREADABLE)
         key, equals, _ = payload[space + 1:end - 1].partition(b"=")
         if not equals or not key:
+            raise UnsafeArchive(UNREADABLE)
+        # GNU tar applies a key with leading whitespace, tarfile does not: refuse the ambiguity
+        if key[:1] in (b" ", b"\t") or b"\0" in key:
             raise UnsafeArchive(UNREADABLE)
         if key == b"size" or key.startswith(b"GNU.sparse."):
             raise UnsafeArchive(BAD_TYPE)
@@ -327,33 +337,44 @@ def _declared_total(infos) -> int:
     return sum(i.file_size for i in infos)
 
 
-def _declared_entries(raw, archive_size: int) -> int | None:
-    """Entry count the end-of-central-directory record (or its zip64 form) declares, read
-    without parsing the directory itself; None when no record can be found (ZipFile then
-    reports the archive as unreadable)."""
-    tail_size = min(archive_size, 65535 + 22 + 20)
-    raw.seek(archive_size - tail_size)
-    tail = raw.read(tail_size)
-    at = tail.rfind(b"PK\x05\x06")
-    if at < 0 or at + 22 > len(tail):
-        return None
-    total = struct.unpack("<H", tail[at + 10:at + 12])[0]
-    if total == 0xFFFF and at >= 20 and tail[at - 20:at - 16] == b"PK\x06\x07":
-        offset = struct.unpack("<Q", tail[at - 12:at - 4])[0]
-        if offset + 56 <= archive_size:
-            raw.seek(offset)
-            record = raw.read(56)
-            if record[:4] == b"PK\x06\x06":
-                total = struct.unpack("<Q", record[32:40])[0]
+CD_ENTRY = 46  # fixed part of a central directory entry
+MAX_CD_BYTES = 64 * 1024 * 1024
+
+
+def _check_central_directory(raw, archive_size: int, limit: int) -> None:
+    """Walk the central directory BEFORE zipfile builds its entry list, bounded in bytes and
+    entries, using zipfile's own end-record selection (same EOCD / zip64 record, same
+    prepended-data arithmetic) so both see the same directory. zipfile ignores the declared
+    entry count and walks by byte size, so this walks by byte size too, and a directory
+    whose real count disagrees with the declared one is refused."""
+    rec = zipfile._EndRecData(raw)
+    if not rec:
+        raise UnsafeArchive(UNREADABLE)
+    size_cd, declared = rec[zipfile._ECD_SIZE], rec[zipfile._ECD_ENTRIES_TOTAL]
+    if size_cd > min(MAX_CD_BYTES, limit * (CD_ENTRY + 1024 + 2 * 65535)):
+        raise UnsafeArchive(LIMIT)
+    start = rec[zipfile._ECD_LOCATION] - size_cd  # offset + prepended data, as zipfile computes it
+    if start < 0 or start + size_cd > archive_size:
+        raise UnsafeArchive(UNREADABLE)
+    raw.seek(start)
+    data = raw.read(size_cd)
     raw.seek(0)
-    return total
+    pos = count = 0
+    while pos < size_cd:
+        if pos + CD_ENTRY > size_cd or data[pos:pos + 4] != zipfile.stringCentralDir:
+            raise UnsafeArchive(UNREADABLE)
+        name, extra, comment = struct.unpack_from("<HHH", data, pos + 28)
+        pos += CD_ENTRY + name + extra + comment
+        count += 1
+        if count > limit:
+            raise UnsafeArchive(LIMIT)
+    if pos != size_cd or count != declared:
+        raise UnsafeArchive(UNREADABLE)
 
 
 def _extract_zip(raw, sink: _Sink, archive_size: int, max_files: int, max_dirs: int, max_total: int,
                  max_ratio: int) -> None:
-    declared_entries = _declared_entries(raw, archive_size)  # before ZipFile builds its entry list
-    if declared_entries is not None and declared_entries > 2 * max_files + max_dirs:
-        raise UnsafeArchive(LIMIT)
+    _check_central_directory(raw, archive_size, 2 * max_files + max_dirs)  # before ZipFile builds its list
     with zipfile.ZipFile(raw) as zf:
         infos = zf.infolist()
         plan = []
@@ -391,6 +412,8 @@ def _refuse_size_overrides(tf: tarfile.TarFile, member: tarfile.TarInfo) -> None
     for headers in (tf.pax_headers, member.pax_headers):
         if "size" in headers or any(key.startswith("GNU.sparse.") for key in headers):
             raise UnsafeArchive(BAD_TYPE)
+    if "path" in tf.pax_headers or "linkpath" in tf.pax_headers:  # only a global header can put them here
+        raise UnsafeArchive(BAD_TYPE)
 
 
 def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_dirs: int, max_total: int,
@@ -410,6 +433,8 @@ def _extract_tar(raw, gzipped: bool, sink: _Sink, max_files: int, max_dirs: int,
                     if rel is not None:
                         sink.make_dir(rel)
                 elif member.isreg() and not member.issparse():
+                    if member.name.endswith("/"):  # GNU tar makes a directory and skips the data
+                        raise UnsafeArchive(BAD_TYPE)
                     rel = sink.accept(member.name, False)
                     declared += member.size
                     sink.declare(member.size)
