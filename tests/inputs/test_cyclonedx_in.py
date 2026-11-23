@@ -319,3 +319,47 @@ def test_spdx_external_ref_purl_credentials_removed(tmp_path):
     comps = parse_sbom(path)
     _assert_no_secrets(comps)
     assert comps[0].identifiers == ["pkg:generic/a@1"]
+
+
+def test_cyclonedx_dropped_identifier_is_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "purl": "pkg:generic/user:pw@h/a@1"})
+    _assert_no_secrets([c])
+    assert c.identifiers == []
+    info = c.unknown_fields["identifiers"]
+    assert info.reason == Reason.unknown
+    assert info.justification == "identifier contained a URL or credentials and was not imported"
+
+
+def test_cyclonedx_dropped_qualifier_is_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "purl": "pkg:generic/a@1?repository_url=https://u:pw@h/"})
+    assert c.identifiers == ["pkg:generic/a@1"]
+    assert "identifiers" in c.unknown_fields
+
+
+def test_cyclonedx_benign_identifier_not_flagged(tmp_path):
+    (c,) = _one(tmp_path, {"name": "a", "purl": "pkg:maven/org.a/core@1?type=jar"})
+    assert "identifiers" not in c.unknown_fields
+
+
+def test_cyclonedx_credentialed_purl_namespace_never_becomes_name(tmp_path):
+    comps = _one(tmp_path, {"purl": "pkg:generic/user:pw@h/a@1"})
+    _assert_no_secrets(comps)
+    assert comps[0].name == "unnamed-s-cdx-0"
+
+
+def test_cyclonedx_purl_subpath_credentials_dropped(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl": "pkg:generic/a@1#sub/https://u:pw@h/x?token=1"})
+    _assert_no_secrets(comps)
+
+
+def test_cyclonedx_cpe_with_url_dropped(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "cpe": "cpe:2.3:a:v:p:1.0:http://user:pw@h/x"})
+    _assert_no_secrets(comps)
+    assert comps[0].identifiers == []
+
+
+def test_cyclonedx_double_encoded_qualifier_dropped(tmp_path):
+    comps = _one(tmp_path, {"name": "a", "purl":
+                            "pkg:generic/a@1?m=https%253A%252F%252Fuser%253Apw%2540h%252Fx%253Ftoken"})
+    _assert_no_secrets(comps)
+    assert comps[0].identifiers == ["pkg:generic/a@1"]

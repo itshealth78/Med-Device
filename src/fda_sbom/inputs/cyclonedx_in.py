@@ -62,9 +62,24 @@ def _version(value: object) -> str | None:
     return version
 
 
+def _scrub(values: list[str | None]) -> tuple[list[str], bool]:
+    """Scrubbed purl/CPE identifiers, and whether any source identifier was
+    dropped or reduced."""
+    out, changed = [], False
+    for raw in values:
+        if not raw:
+            continue
+        clean = safe_purl(raw)
+        changed = changed or clean != raw.strip()
+        if clean:
+            out.append(clean)
+    return out, changed
+
+
 def _build(name: object, version: object, producer: str | None, identifiers: list[str],
            hashes: list[Hash], licenses: list[str], detail: str,
-           placeholder: str, malformed: bool = False) -> Component:
+           placeholder: str, malformed: bool = False,
+           identifiers_dropped: bool = False) -> Component:
     version_s = _version(version)
     unknown: dict[str, UnknownInfo] = {}
     name_s = _str(name)
@@ -86,6 +101,10 @@ def _build(name: object, version: object, producer: str | None, identifiers: lis
         unknown["producer"] = UnknownInfo(
             reason=Reason.unknown, justification="supplier not stated in the source SBOM"
         )
+    if identifiers_dropped:
+        unknown["identifiers"] = UnknownInfo(
+            reason=Reason.unknown,
+            justification="identifier contained a URL or credentials and was not imported")
     return Component(
         name=name_s,
         producer=producer,
@@ -155,8 +174,7 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
                 break
         if producer is None:
             producer = _text(raw.get("publisher"))
-        identifiers = [i for i in (safe_purl(v) for v in (_str(raw.get("purl")), _str(raw.get("cpe")))
-                                   if v) if i]
+        identifiers, id_dropped = _scrub([_str(raw.get("purl")), _str(raw.get("cpe"))])
         hashes = [
             h for h in (_hash(_dict(h).get("alg"), _dict(h).get("content"))
                         for h in _list(raw.get("hashes"))) if h
@@ -174,7 +192,7 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
                 licenses.append(value)
         comp = _build(raw.get("name"), raw.get("version"), producer, identifiers,
                       hashes, _dedupe(licenses), detail,
-                      _placeholder(identifiers, detail, index), entry is None)
+                      _placeholder(identifiers, detail, index), entry is None, id_dropped)
         ref = _str(raw.get("bom-ref"))
         if ref:
             ref_to_id[ref] = identity_key(comp.name, comp.producer, comp.identifiers)
@@ -209,13 +227,12 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
         packages = [None]  # present but wrong-shaped: flagged placeholder
     for index, entry in enumerate(_list(packages)):
         raw = _dict(entry)
-        identifiers = []
+        locators = []
         for ref in _list(raw.get("externalRefs")):
             ref = _dict(ref)
             if ref.get("referenceType") in ("purl", "cpe22Type", "cpe23Type"):
-                loc = safe_purl(_str(ref.get("referenceLocator")) or "")
-                if loc:
-                    identifiers.append(loc)
+                locators.append(_str(ref.get("referenceLocator")))
+        identifiers, id_dropped = _scrub(locators)
         hashes = [
             h for h in (_hash(_dict(h).get("algorithm"), _dict(h).get("checksumValue"))
                         for h in _list(raw.get("checksums"))) if h
@@ -228,7 +245,8 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
                 break
         comp = _build(raw.get("name"), raw.get("versionInfo"), _spdx_supplier(raw.get("supplier")),
                       _dedupe(identifiers), hashes, licenses, detail,
-                      _placeholder(identifiers, detail, index), not isinstance(entry, dict))
+                      _placeholder(identifiers, detail, index), not isinstance(entry, dict),
+                      id_dropped)
         comps.append(comp)
         spdx_id = _str(raw.get("SPDXID"))
         if spdx_id:

@@ -138,6 +138,8 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
         if include:
             # the included file's components are unknown unless it is uploaded too
             target = include.group(1) or "(unnamed)"
+            if "://" not in target and "@" not in target:
+                target = target.rsplit("/", 1)[-1] or target  # a local path reduces to its file name
             out.append((_build("pypi", None, None, "version not stated in the source", detail,
                                len(out), f"included file {safe_text(target)} not part of this upload"), []))
             continue
