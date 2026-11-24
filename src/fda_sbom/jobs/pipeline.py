@@ -130,6 +130,7 @@ class PipelineResult:
     warnings: tuple[str, ...]
     local_patch_notes: tuple[str, ...]
     outcomes: tuple[UploadOutcome, ...]
+    overlay_revision: int = 0  # the review state this result reflects (kept in the summary, not result.json)
 
 
 class _Failed(Exception):
@@ -581,6 +582,8 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
     outcomes: list[UploadOutcome] = []
     kinds: set[str] = set()
     purgeable: list[int] = []
+    # first: a corrupt review file fails the run before any work is spent (JobError passes _stage)
+    overlay = _stage("overlay", review.load_overlay, store, job.id, job.owner_id)
     if stale_failures:
         warnings.append(f"{stale_failures} leftover extraction director(ies) from an earlier run could not be removed")
     for upload in store.list_uploads(job.id, job.owner_id):
@@ -619,6 +622,13 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
 
     merged, conflicts = _stage("merge", normalize.merge, components)
     del components  # the parsed copies are not needed again: peak memory is what bounds the job size
+    component_ids = {c.id for c in merged}
+    missing = review.unmatched_component_entries(component_ids, overlay)
+    if missing:
+        warnings.append(f"{missing} review entries referred to components no longer present")
+    # identity edits (version, identifiers...) go in BEFORE enrichment: the lookups must ask about
+    # what the customer corrected, not show vulnerability data of the old version
+    merged = _stage("overlay", review.apply_pre_enrich, merged, overlay)
     guards = (_GuardedVuln(deps.vuln, _Breaker(BREAKER_THRESHOLD)),
               _GuardedKev(deps.kev, _Breaker(1, count_all=True)),  # a down feed is not retried within the run
               _GuardedSupport(deps.support, _Breaker(BREAKER_THRESHOLD)))
@@ -650,9 +660,7 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
             warnings.append(f"the {label} lookup service failed repeatedly: its remaining lookups in this run "
                             "were skipped and those components are marked as failed lookups")
 
-    def apply_overlay():
-        return review.apply_overlay(enriched, review.load_overlay(store, job.id, job.owner_id))
-    final = _stage("overlay", apply_overlay)
+    final = _stage("overlay", review.apply_post_enrich, enriched, overlay)
 
     def assemble():
         document = SbomDocument(device_name=job.device_name, build_version=job.build_version, components=final,
@@ -662,8 +670,12 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         # kind and field), in ascending upload id: a fixed, deterministic order.
         gaps = gaps_module.analyze(document, conflicts, unanswered_ids, deps.today)
         gaps += [_upload_gap(o) for o in sorted(outcomes, key=lambda o: o.upload_id) if o.status == "failed"]
-        return PipelineResult(document, tuple(gaps), tuple(conflicts), gaps_module.summarize(document, gaps),
-                              tuple(warnings), tuple(patch_notes), tuple(outcomes))
+        resolved = review.apply_gap_resolutions(gaps, overlay)
+        unmatched = review.unmatched_resolutions(component_ids, resolved, overlay)
+        if unmatched:
+            warnings.append(f"{unmatched} review gap justifications referred to gaps no longer present")
+        return PipelineResult(document, resolved, tuple(conflicts), gaps_module.summarize(document, gaps),
+                              tuple(warnings), tuple(patch_notes), tuple(outcomes), overlay.revision)
     return _stage("analyze", assemble), purgeable
 
 
@@ -769,6 +781,7 @@ class ResultSummary:
     outcomes: tuple[UploadOutcome, ...]
     run_id: str
     result_sha256: str
+    overlay_revision: int = 0
 
 
 def _outcome_dicts(outcomes) -> list[dict]:
@@ -782,7 +795,8 @@ def _dump_summary(result: PipelineResult, result_size: int, result_sha256: str, 
         "created": result.document.created.isoformat(),
         "completeness": result.completeness.model_dump(mode="json"),
         "component_count": len(result.document.components), "gap_count": len(result.gaps),
-        "conflict_count": len(result.conflicts), "warnings": list(result.warnings),
+        "conflict_count": len(result.conflicts), "overlay_revision": result.overlay_revision,
+        "warnings": list(result.warnings),
         "local_patch_notes": list(result.local_patch_notes), "outcomes": _outcome_dicts(result.outcomes),
     }, sort_keys=True, ensure_ascii=False).encode("utf-8")
 
@@ -868,9 +882,14 @@ def load_result_summary(store: JobStore, job_id: str, owner_id: str, *,
             Completeness.model_validate(data["completeness"]), data["component_count"], data["gap_count"],
             data["conflict_count"], tuple(str(w) for w in data["warnings"]),
             tuple(str(n) for n in data["local_patch_notes"]), tuple(_outcome(o) for o in data["outcomes"]),
-            str(data["run_id"]), str(data["result_sha256"]))
+            str(data["run_id"]), str(data["result_sha256"]), data["overlay_revision"])
+        if type(summary.overlay_revision) is not int or summary.overlay_revision < 0:
+            raise ValueError
     except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
         raise ResultUnreadable(NO_SUMMARY) from None
+    pinned = store.get_job(job_id, owner_id).finalized_sha256
+    if pinned is not None and summary.result_sha256 != pinned:  # a finalized result is pinned to its hash
+        raise ResultUnreadable(NO_SUMMARY)
     if verify:
         handle = open_result(store, job_id, owner_id)
         if handle is None:

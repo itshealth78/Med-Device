@@ -43,9 +43,13 @@ BAD_RESULT_NAME = "invalid result name"
 SUPERSEDED = "run superseded"
 RESULT_TOO_LARGE = "result too large"
 RESULT_UNREADABLE = "stored result is unreadable"
+REVIEW_TOO_LARGE = "review data too large"
+REVIEW_UNREADABLE = "review data unreadable"
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MAX_RESULT_BYTES = 160 * 1024 * 1024
+OVERLAY_BLOB = "review.json"  # the customer's review decisions, beside (never inside) result.json
+MAX_OVERLAY_BYTES = 5 * 1024 * 1024
 RUN_LOCK_TTL_S = 1800
 MAX_AGE_DAYS = 36_500
 DB_TIMEOUT = 30
@@ -90,6 +94,7 @@ _MIGRATIONS = {
     1: ("ALTER TABLE jobs ADD COLUMN running INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE jobs ADD COLUMN run_started TEXT"),
     2: ("ALTER TABLE jobs ADD COLUMN run_token TEXT",),
+    3: ("ALTER TABLE jobs ADD COLUMN finalized_sha256 TEXT",),
 }
 
 
@@ -118,6 +123,7 @@ class JobRecord:
     keep_source: bool
     finalized_by: str | None
     finalized_at: datetime | None
+    finalized_sha256: str | None = None  # the result.json hash pinned at finalization
 
 
 @dataclass(frozen=True)
@@ -147,7 +153,7 @@ def _time(value: str | None) -> datetime | None:
 def _job(row: sqlite3.Row) -> JobRecord:
     return JobRecord(row["id"], row["owner_id"], row["device_name"], row["build_version"],
                      _time(row["created"]), row["status"], bool(row["keep_source"]),
-                     row["finalized_by"], _time(row["finalized_at"]))
+                     row["finalized_by"], _time(row["finalized_at"]), row["finalized_sha256"])
 
 
 def _upload(row: sqlite3.Row) -> UploadRecord:
@@ -391,8 +397,12 @@ class JobStore:
             raise
         return job_id
 
-    def _stamp(self) -> str:
-        t = self._now()
+    def timestamp(self) -> str:
+        """The store clock as an ISO string: the only clock review decisions are stamped with."""
+        return self._stamp()
+
+    def _stamp(self, at: datetime | None = None) -> str:
+        t = self._now() if at is None else at
         return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
 
     @_guarded
@@ -405,8 +415,28 @@ class JobStore:
     def set_keep_source(self, job_id: str, owner_id: str, keep: bool) -> None:
         _check_id(job_id)
         with self._conn(write=True) as conn:
-            self._owned(conn, job_id, owner_id)
+            if self._owned(conn, job_id, owner_id)["status"] != "open":
+                raise JobLocked(LOCKED)
             conn.execute("UPDATE jobs SET keep_source = ? WHERE id = ?", (1 if keep else 0, job_id))
+
+    @_guarded
+    def finalize_job(self, job_id: str, owner_id: str, validate: Callable[[], str], *,
+                     at: datetime | None = None) -> JobRecord:
+        """Lock the job for good, in one transaction. `validate` runs under the write lock (no run
+        can start and no review action can land meanwhile) and returns the result sha256 to pin;
+        anything it raises leaves the job open. JobLocked if already finalized, JobBusy during a run."""
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            job = self._owned(conn, job_id, owner_id)
+            if job["status"] != "open":
+                raise JobLocked(LOCKED)
+            if self._active(job):
+                raise JobBusy(BUSY)
+            sha = validate()
+            conn.execute("UPDATE jobs SET status = 'finalized', finalized_by = ?, finalized_at = ?,"
+                         " finalized_sha256 = ?, running = 0, run_started = NULL, run_token = NULL WHERE id = ?",
+                         (owner_id, self._stamp(at), sha, job_id))
+            return _job(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
 
     # ------------------------------------------------------------- uploads
 
@@ -655,34 +685,91 @@ class JobStore:
         unless that run still holds the job lock."""
         _check_id(job_id)
         name = self._result_name(name)
+        with self._conn(write=True) as conn:
+            job = self._owned(conn, job_id, owner_id)
+            if job["status"] != "open":
+                raise JobLocked(LOCKED)
+            if run_token is not None and not self._held(job, self._token(run_token)):
+                raise JobBusy(SUPERSEDED)
+            if not isinstance(data, (bytes, bytearray)):
+                raise ValueError("result data must be bytes")
+            if len(data) > MAX_RESULT_BYTES:
+                raise ResultTooLarge(RESULT_TOO_LARGE)
+            self._store_blob(job_id, name, data)
+
+    def _store_blob(self, job_id: str, name: str, data: bytes | bytearray) -> None:
+        """Atomic replace of <job>/results/<name>; the caller holds the write lock."""
         temp: Path | None = None
         try:
-            with self._conn(write=True) as conn:
-                job = self._owned(conn, job_id, owner_id)
-                if job["status"] != "open":
-                    raise JobLocked(LOCKED)
-                if run_token is not None and not self._held(job, self._token(run_token)):
-                    raise JobBusy(SUPERSEDED)
-                if not isinstance(data, (bytes, bytearray)):
-                    raise ValueError("result data must be bytes")
-                if len(data) > MAX_RESULT_BYTES:
-                    raise ResultTooLarge(RESULT_TOO_LARGE)
-                results = self._results_dir(job_id)
-                temp = results / f".tmp-{uuid.uuid4().hex}"
-                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                try:
-                    os.fchmod(fd, 0o600)
-                    _write_all(fd, data)
-                finally:
-                    os.close(fd)
-                os.replace(temp, results / name)
-                temp = None
-        except BaseException as e:
+            results = self._results_dir(job_id)
+            temp = results / f".tmp-{uuid.uuid4().hex}"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, data)
+            finally:
+                os.close(fd)
+            os.replace(temp, results / name)
+            temp = None
+        except OSError:
+            raise JobError(STORAGE) from None
+        finally:
             if temp is not None:
                 temp.unlink(missing_ok=True)  # only ever the O_EXCL file this call created
-            if isinstance(e, OSError):
-                raise JobError(STORAGE) from None
-            raise
+
+    # ------------------------------------------------------------- review overlay
+
+    def _read_overlay_file(self, job_id: str) -> bytes | None:
+        """review.json, or None when absent; JobError(REVIEW_UNREADABLE) for anything not a plain
+        regular file within MAX_OVERLAY_BYTES. Never followed through a symlink."""
+        path = self._job_dir(job_id) / "results" / OVERLAY_BLOB
+        if Path(os.path.realpath(path.parent)) != path.parent:
+            raise JobError(REVIEW_UNREADABLE)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise JobError(REVIEW_UNREADABLE) from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise JobError(REVIEW_UNREADABLE)
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                data = f.read(MAX_OVERLAY_BYTES + 1)
+        except OSError:
+            raise JobError(REVIEW_UNREADABLE) from None
+        finally:
+            os.close(fd)
+        if len(data) > MAX_OVERLAY_BYTES:
+            raise JobError(REVIEW_UNREADABLE)
+        return data
+
+    @_guarded
+    def read_overlay(self, job_id: str, owner_id: str) -> bytes | None:
+        _check_id(job_id)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        return self._read_overlay_file(job_id)
+
+    @_guarded
+    def update_overlay(self, job_id: str, owner_id: str, change: Callable[[bytes | None], bytes | None]) -> None:
+        """Read-modify-write of review.json under the write lock, so concurrent review actions
+        cannot lose each other's updates. `change` gets the current bytes (None when absent) and
+        returns the new bytes, or None for no change; what it raises leaves the file as it was.
+        JobLocked on a finalized job, JobBusy while a run is active."""
+        _check_id(job_id)
+        with self._conn(write=True) as conn:
+            job = self._owned(conn, job_id, owner_id)
+            if job["status"] != "open":
+                raise JobLocked(LOCKED)
+            if self._active(job):
+                raise JobBusy(BUSY)
+            data = change(self._read_overlay_file(job_id))
+            if data is None:
+                return
+            if len(data) > MAX_OVERLAY_BYTES:
+                raise JobError(REVIEW_TOO_LARGE)
+            self._store_blob(job_id, OVERLAY_BLOB, data)
 
     def _results_dir(self, job_id: str) -> Path:
         """<job>/results, created on first use (jobs from the 12a layout have none). Never a symlink."""

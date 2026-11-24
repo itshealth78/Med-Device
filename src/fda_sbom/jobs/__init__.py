@@ -1,5 +1,19 @@
 from fda_sbom.jobs.errors import JobBusy, JobError, JobLocked, JobNotFound, UnsafeArchive, UploadRejected
+from fda_sbom.jobs.review import (
+    FinalizeRecord,
+    Overlay,
+    clear_gap_resolution,
+    confirm_component,
+    edit_component,
+    finalize,
+    load_overlay,
+    resolve_gap,
+    revert_component_edit,
+    unconfirm_component,
+)
 from fda_sbom.jobs.store import InputKind, JobRecord, JobStore, PurgeResult, UploadRecord
 
-__all__ = ["InputKind", "JobBusy", "JobError", "JobLocked", "JobNotFound", "JobRecord", "JobStore",
-           "PurgeResult", "UnsafeArchive", "UploadRecord", "UploadRejected"]
+__all__ = ["FinalizeRecord", "InputKind", "JobBusy", "JobError", "JobLocked", "JobNotFound", "JobRecord",
+           "JobStore", "Overlay", "PurgeResult", "UnsafeArchive", "UploadRecord", "UploadRejected",
+           "clear_gap_resolution", "confirm_component", "edit_component", "finalize", "load_overlay",
+           "resolve_gap", "revert_component_edit", "unconfirm_component"]

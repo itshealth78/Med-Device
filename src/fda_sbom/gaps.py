@@ -95,6 +95,13 @@ _MESSAGES["lookup_failed"] = "A lookup failed; this result is missing, not clean
 _UNSUPPORTED_LEVELS = {SupportLevel.no_longer_maintained, SupportLevel.abandoned}
 
 _CONFIRMING = {Confidence.verified, Confidence.parsed, Confidence.customer_entered}
+CUSTOMER_CONFIRMATION = "customer_confirmation"  # provenance source the customer's confirmation leaves
+
+
+def is_confirmed(c: Component) -> bool:
+    """The customer confirmed this component: the AI and scan entries stay in its provenance
+    (the audit trail shows both) but no longer make it unconfirmed."""
+    return any(p.source == CUSTOMER_CONFIRMATION for p in c.provenance)
 
 
 class Gap(BaseModel, frozen=True):
@@ -172,9 +179,10 @@ def _component_gaps(c: Component, conflicted: set[str], today: date) -> list[Gap
         add("vuln_lookup_unavailable", "vuln")
 
     confidences = {p.confidence for p in c.provenance}
-    if Confidence.ai_unconfirmed in confidences:
+    confirmed = is_confirmed(c)
+    if Confidence.ai_unconfirmed in confidences and not confirmed:
         add("ai_unconfirmed", "confidence", Reason.ai_unconfirmed)
-    elif Confidence.scanned_low in confidences and not confidences & _CONFIRMING:
+    elif Confidence.scanned_low in confidences and not confidences & _CONFIRMING and not confirmed:
         add("low_confidence_scan", "confidence")
     return out
 
@@ -218,7 +226,7 @@ def summarize(doc: SbomDocument, gaps: list[Gap]) -> Completeness:
         confidences = {p.confidence for p in c.provenance}
         has_gap = c.id in with_gap_ids
         with_gaps += has_gap
-        if Confidence.ai_unconfirmed in confidences:
+        if Confidence.ai_unconfirmed in confidences and not is_confirmed(c):
             ai += 1
         elif not has_gap and confidences & _CONFIRMING:
             verified += 1

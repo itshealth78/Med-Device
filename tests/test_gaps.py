@@ -476,3 +476,38 @@ def test_the_vulnerability_cap_in_texts_comes_from_one_constant(monkeypatch):
     n = str(MAX_VULNS_PER_COMPONENT)
     assert n in gaps._MESSAGES["vulns_truncated"] and n in report.PARTIAL_REASONS["vulns_truncated"]
     assert n in enrich._TRUNCATED
+
+
+# ------------------------------------------------------- customer confirmation
+
+def confirmation():
+    return Provenance(source="customer_confirmation", detail="", confidence=Confidence.customer_entered)
+
+
+def test_confirmed_ai_component_has_no_ai_unconfirmed_gap():
+    c = clean(provenance=[prov(Confidence.ai_unconfirmed), confirmation()])
+    assert run(c) == []
+    assert Confidence.ai_unconfirmed in {p.confidence for p in c.provenance}  # the trail keeps the AI entry
+
+
+def test_confirmed_scan_component_has_no_low_confidence_gap():
+    assert run(clean(provenance=[prov(Confidence.scanned_low), confirmation()])) == []
+
+
+def test_customer_edit_alone_does_not_confirm_an_ai_component():
+    edit = Provenance(source="customer_edit", detail="name", confidence=Confidence.customer_entered)
+    assert kinds(run(clean(provenance=[prov(Confidence.ai_unconfirmed), edit]))) == ["ai_unconfirmed"]
+
+
+def test_completeness_counts_only_unconfirmed_ai_components():
+    unconfirmed = clean("a", provenance=[prov(Confidence.ai_unconfirmed)])
+    confirmed = clean("b", provenance=[prov(Confidence.ai_unconfirmed), confirmation()])
+    d = doc(unconfirmed, confirmed)
+    comp = summarize(d, analyze(d, [], [], today=TODAY))
+    assert (comp.ai_unconfirmed, comp.verified, comp.with_gaps) == (1, 1, 1)
+
+
+def test_a_confirmed_component_with_another_gap_is_not_verified():
+    d = doc(clean(version="unknown", provenance=[prov(Confidence.ai_unconfirmed), confirmation()]))
+    comp = summarize(d, analyze(d, [], [], today=TODAY))
+    assert (comp.ai_unconfirmed, comp.verified, comp.with_gaps) == (0, 0, 1)

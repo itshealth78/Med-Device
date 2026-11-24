@@ -64,7 +64,7 @@ def test_create_get_roundtrip(store, clock):
 
 def test_schema_is_versioned_wal_with_foreign_keys(store):
     conn = sqlite3.connect(store._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     conn.close()
 
@@ -1042,7 +1042,7 @@ def test_store_upgrades_a_version_1_database_and_keeps_its_jobs(tmp_path, clock)
     s.end_run(job_id, "alice", token)
     s.write_result(job_id, "alice", "result.json", b"x")
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 4
     conn.close()
 
 
@@ -1050,7 +1050,7 @@ def test_future_schema_version_is_still_refused(tmp_path):
     data = tmp_path / "future"
     data.mkdir(mode=0o700)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    conn.execute("PRAGMA user_version=4")
+    conn.execute("PRAGMA user_version=5")
     conn.close()
     with pytest.raises(JobError, match="^unsupported job store schema version$"):
         JobStore(data)

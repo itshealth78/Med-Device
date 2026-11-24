@@ -45,3 +45,10 @@ These cannot be detected and may pass through unchanged:
 - Credentials split across whitespace (`user: pw @ host`).
 - Free text with a `word:text@host` shape (for example `Contact:sales@acme.com`, or a purl written
   into prose) is treated as credential-shaped and reduced to the host part, with the redaction flag.
+
+## Customer review text
+
+Review edits and gap justifications (`src/fda_sbom/jobs/review.py`) go through the same `scrub()`; an
+edited name, version or supplier that is altered sets `unknown_fields["<field>_redacted"]` exactly as
+pipeline text does. Identifiers go through `safe_identifier()` and a rejected one raises instead of being
+dropped. Nothing the customer typed appears in an exception message or a warning: counts only.

@@ -372,7 +372,7 @@ def test_extracted_source_is_removed_when_the_run_raises(store, job, deps, monke
 
     def boom(components, overlay):
         raise RuntimeError("boom")
-    monkeypatch.setattr(review, "apply_overlay", boom)
+    monkeypatch.setattr(review, "apply_pre_enrich", boom)
     seen = {}
     original = pipeline.archive.extract_archive
 
@@ -582,18 +582,22 @@ def test_gap_order_is_deterministic_with_upload_gaps_last_numerically(store, job
     assert first.gaps[-12].kind == "unanswered_question"
 
 
-def test_overlay_hook_is_called_once_with_components_then_overlay_after_enrichment(store, job, deps, monkeypatch):
+def test_overlay_hooks_run_in_order_around_enrichment(store, job, deps, monkeypatch):
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
     calls = []
     overlay = review.Overlay()
     monkeypatch.setattr(review, "load_overlay", lambda s, j, o: (calls.append(("load", j, o)), overlay)[1])
 
-    def spy(components, ov):
-        calls.append(("apply", [c.lookup_status["vuln"] for c in components], ov))
-        return components
-    monkeypatch.setattr(review, "apply_overlay", spy)
+    def hook(name):
+        def spy(components, ov):
+            calls.append((name, [c.lookup_status["vuln"] for c in components], ov))
+            return components
+        return spy
+    monkeypatch.setattr(review, "apply_pre_enrich", hook("pre"))
+    monkeypatch.setattr(review, "apply_post_enrich", hook("post"))
     run(store, job, deps)
-    assert calls == [("load", job, "alice"), ("apply", ["ok", "ok"], overlay)]
+    assert calls == [("load", job, "alice"), ("pre", ["not_run", "not_run"], overlay),
+                     ("post", ["ok", "ok"], overlay)]
 
 
 # ------------------------------------------------------- locks, atomicity
@@ -665,7 +669,7 @@ def test_lock_is_released_and_previous_result_kept_when_a_run_raises(store, job,
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
     good = run(store, job, deps)
     before = store.read_result(job, "alice", "result.json")
-    monkeypatch.setattr(review, "apply_overlay", lambda c, o: (_ for _ in ()).throw(RuntimeError(CANARY)))
+    monkeypatch.setattr(review, "apply_post_enrich", lambda c, o: (_ for _ in ()).throw(RuntimeError(CANARY)))
     with pytest.raises(PipelineFailed) as info:
         run(store, job, deps)
     assert str(info.value) == "pipeline failed" and info.value.stage == "overlay"
