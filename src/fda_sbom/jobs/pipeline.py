@@ -912,7 +912,7 @@ def load_result_summary(store: JobStore, job_id: str, owner_id: str, *,
 def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult | None:
     """The result of the last successful run, or None if there has been none. Results larger
     than MAX_LOAD_BYTES are refused (ResultTooLarge): use load_result_summary and
-    read_result_bytes for those."""
+    open_verified_result or read_verified_result_bytes for those."""
     size = store.result_size(job_id, owner_id, RESULT_BLOB)
     if size is not None and size > MAX_LOAD_BYTES:
         raise ResultTooLarge(TOO_LARGE_TO_LOAD)

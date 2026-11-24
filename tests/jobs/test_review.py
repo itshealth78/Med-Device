@@ -821,16 +821,46 @@ def test_an_edited_but_unconfirmed_ai_component_stays_unconfirmed_in_every_outpu
 
 # ----------------------------------------------------- fix round 1: hardening
 
-def test_load_result_refuses_a_tampered_result_after_finalize(store, job, deps):
+def tamper_same_length(store, job):
+    """Change one component name in result.json to another of the same length: still valid JSON."""
+    p = store._root / job / "results" / "result.json"
+    raw = p.read_bytes()
+    changed = raw.replace(b'"flask"', b'"flasK"', 1)
+    assert changed != raw and len(changed) == len(raw)
+    p.write_bytes(changed)
+
+
+def test_load_result_refuses_a_same_length_valid_json_tamper_after_finalize(store, job, deps):
     seeded(store, job, deps)
     fin(store, job)
     assert load_result(store, job, "alice") is not None
-    p = store._root / job / "results" / "result.json"
-    p.write_bytes(p.read_bytes()[:-1] + b" ")
-    with pytest.raises(ResultUnreadable):
+    tamper_same_length(store, job)
+    with pytest.raises(ResultUnreadable, match="^stored result is unreadable$"):
         load_result(store, job, "alice")
+
+
+def test_load_result_does_not_pin_an_open_job(store, job, deps):
+    seeded(store, job, deps)
+    tamper_same_length(store, job)
+    assert "flasK" in [c.id for c in load_result(store, job, "alice").document.components]
+
+
+def test_read_verified_result_bytes_refuses_a_same_length_tamper(store, job, deps):
+    seeded(store, job, deps)
+    fin(store, job)
+    tamper_same_length(store, job)
     with pytest.raises(ResultUnreadable):
         pipeline.read_verified_result_bytes(store, job, "alice")
+
+
+def test_open_verified_result_and_the_verified_summary_refuse_a_same_length_tamper(store, job, deps):
+    seeded(store, job, deps)
+    fin(store, job)
+    tamper_same_length(store, job)
+    with pytest.raises(ResultUnreadable):
+        pipeline.open_verified_result(store, job, "alice")
+    with pytest.raises(ResultUnreadable):
+        load_result_summary(store, job, "alice", verify=True)
 
 
 def test_read_verified_result_bytes_returns_the_stored_bytes(store, job, deps):

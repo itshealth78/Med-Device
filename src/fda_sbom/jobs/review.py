@@ -6,7 +6,7 @@ from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, get_args
 
-from fda_sbom.gaps import CUSTOMER_CONFIRMATION, Gap, GapKind
+from fda_sbom.gaps import CUSTOMER_CONFIRMATION, CUSTOMER_EDIT, Gap, GapKind
 from fda_sbom.inputs.sanitize import MAX_INPUT, safe_identifier, scrub
 from fda_sbom.jobs import store as store_module
 from fda_sbom.jobs.errors import JobError, JobLocked
@@ -28,7 +28,7 @@ MAX_LIST = 20  # identifiers, licenses, device functions per component
 MAX_COMPONENT_ID = 4096
 MAX_GAP_KEY = MAX_COMPONENT_ID + 256
 OVERLAY_VERSION = 1
-EDIT_SOURCE = "customer_edit"
+EDIT_SOURCE = CUSTOMER_EDIT
 
 TOO_LARGE = store_module.REVIEW_TOO_LARGE
 UNREADABLE = store_module.REVIEW_UNREADABLE

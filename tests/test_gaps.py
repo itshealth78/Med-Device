@@ -527,3 +527,16 @@ def test_a_customer_edit_does_not_confirm_a_low_confidence_scan():
 
 def test_a_confirmation_after_an_edit_clears_the_low_confidence_scan():
     assert run(clean(provenance=[prov(Confidence.scanned_low), customer_edit(), confirmation()])) == []
+
+
+def test_a_component_with_only_an_edit_entry_is_not_confirmed_or_verified():
+    d = doc(clean(provenance=[customer_edit()]))
+    gaps = analyze(d, [], [], today=TODAY)
+    comp = summarize(d, gaps)
+    assert gaps == [] and (comp.verified, comp.ai_unconfirmed, comp.with_gaps) == (0, 0, 0)
+
+
+def test_summarize_alone_counts_an_edited_scan_as_unverified():
+    d = doc(clean(provenance=[prov(Confidence.scanned_low), customer_edit()]))
+    comp = summarize(d, analyze(d, [], [], today=TODAY))
+    assert (comp.verified, comp.with_gaps, comp.gap_count) == (0, 1, 1)

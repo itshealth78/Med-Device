@@ -96,13 +96,14 @@ _UNSUPPORTED_LEVELS = {SupportLevel.no_longer_maintained, SupportLevel.abandoned
 
 _CONFIRMING = {Confidence.verified, Confidence.parsed, Confidence.customer_entered}
 CUSTOMER_CONFIRMATION = "customer_confirmation"  # provenance source the customer's confirmation leaves
+CUSTOMER_EDIT = "customer_edit"  # provenance source an applied customer edit leaves (never confirms)
 
 
 def _confidences(c: Component) -> set[Confidence]:
     """The confidence levels of a component's provenance, without the customer's own edits: an edit
     of some other field says nothing about whether an AI or scan finding is right, so only a
     customer_confirmation entry confirms it."""
-    return {p.confidence for p in c.provenance if p.source != "customer_edit"}
+    return {p.confidence for p in c.provenance if p.source != CUSTOMER_EDIT}
 
 
 def is_confirmed(c: Component) -> bool:
