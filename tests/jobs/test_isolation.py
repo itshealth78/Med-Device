@@ -130,6 +130,7 @@ def _gone(pid: int) -> bool:
     return False
 
 
+@pytest.mark.slow
 def test_grandchild_holding_the_pipe_cannot_extend_the_timeout(tmp_path, warm):
     pid_file = tmp_path / "pid"
     start = time.monotonic()
@@ -147,3 +148,57 @@ def test_a_finished_child_leaves_no_grandchild_behind(tmp_path, warm):
     assert time.monotonic() - start < 15  # not held up by the grandchild's copy of the pipe
     assert _gone(int(pid_file.read_text()))
     assert _children() == warm
+
+
+def test_child_is_hardened_against_core_dumps():
+    dumpable, core = run_isolated(h.hardening, (), timeout_s=60, memory_mb=512)
+    assert dumpable == 0 and core == [1, 1]
+
+
+def test_pipe_numbered_above_1023_still_works():
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1200:
+        pytest.skip("hard descriptor limit too low")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1500), hard))
+    held = []
+    try:
+        held = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        assert max(held) > 1023
+        assert run_isolated(h.add, (1, 2), timeout_s=60, memory_mb=512) == 3
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+_HARNESS = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+import isolation_helpers as h
+from fda_sbom.jobs.isolation import run_isolated
+run_isolated(h.write_pid_and_sleep, (sys.argv[3],), timeout_s=600, memory_mb=512)
+"""
+
+
+@pytest.mark.slow
+def test_child_dies_when_its_parent_is_killed(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    pid_file = tmp_path / "pid"
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    harness = subprocess.Popen([sys.executable, "-c", _HARNESS, os.path.join(root, "src"),
+                                os.path.dirname(os.path.abspath(__file__)), str(pid_file)])
+    try:
+        for _ in range(200):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        harness.send_signal(signal.SIGKILL)
+        harness.wait()
+        assert _gone(pid)
+    finally:
+        harness.kill()
+        harness.wait()

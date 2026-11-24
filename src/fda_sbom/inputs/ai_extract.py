@@ -168,7 +168,7 @@ def extract_components(text: str, source_name: str, client: LlmClient) -> list[C
 
 
 def extract_components_with_warnings(
-        text: str, source_name: str, client: LlmClient) -> tuple[list[Component], list[str]]:
+        text: str, source_name: str, client: LlmClient, *, unique: str = "") -> tuple[list[Component], list[str]]:
     """Ask the model for components found in the document. The document goes only in
     the user message; the model output is data, parsed strictly, and checked against
     the document so nothing is invented. Warnings are constant text. A provider
@@ -184,6 +184,8 @@ def extract_components_with_warnings(
     docs = _Doc(text)
     detail = safe_text(source_name) or "document"
     stem = re.sub(r"[^a-z0-9]+", "-", Path(source_name).stem.lower()).strip("-") or "document"
+    if unique:  # placeholder names of two documents with one display name must not merge
+        stem = f"{stem}-{unique}"
     components: list[Component] = []
     counts = dict(empty=0, name=0, producer=0, nameless=0)
     version_warnings: list[str] = []

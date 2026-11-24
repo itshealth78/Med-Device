@@ -594,3 +594,20 @@ def test_parse_sbom_text_rejects_non_json():
     from fda_sbom.inputs.cyclonedx_in import parse_sbom_text
     with pytest.raises(UnsupportedFormat, match="not readable JSON"):
         parse_sbom_text("{nope", "x.json")
+
+
+def test_sbom_limit_counts_nested_components_and_spdx_packages(monkeypatch):
+    from fda_sbom.inputs import cyclonedx_in
+    from fda_sbom.inputs.errors import ComponentLimitExceeded
+    nested = json.dumps({"bomFormat": "CycloneDX", "components": [{"name": "a", "components": [{"name": "b"}]},
+                                                                  {"name": "c"}]})
+    spdx = json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{"name": f"p{i}"} for i in range(3)]})
+    assert len(cyclonedx_in.parse_sbom_text(nested, "n.json", limit=3)) == 3
+    assert len(cyclonedx_in.parse_sbom_text(spdx, "s.json", limit=3)) == 3
+    built = []
+    real = cyclonedx_in._build
+    monkeypatch.setattr(cyclonedx_in, "_build", lambda *a, **k: (built.append(1), real(*a, **k))[1])
+    for text in (nested, spdx):
+        with pytest.raises(ComponentLimitExceeded, match="^component limit exceeded$"):
+            cyclonedx_in.parse_sbom_text(text, "x.json", limit=2)
+    assert built == []

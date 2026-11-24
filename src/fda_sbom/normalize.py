@@ -16,7 +16,10 @@ class Conflict:
 def _squash(text: str) -> str:
     # never empty: names with no ASCII alphanumerics (CJK, pure punctuation)
     # fall back to the stripped lowercase text so they stay distinct
-    return re.sub(r"[^a-z0-9]", "", text.lower()) or text.strip().lower() or text
+    # separators collapse to ONE hyphen (PEP 503 style) and are never deleted: "foo_bar",
+    # "foo.bar" and "FOO  BAR" are "foo-bar", but "pkg-1-10" and "pkg-11-0" stay distinct
+    squashed = re.sub(r"[^a-z0-9-]", "", re.sub(r"[-_.\s]+", "-", text.lower())).strip("-")
+    return squashed or text.strip().lower() or text
 
 
 def _parse_identifier(value: str) -> tuple[str, str | None, str] | None:

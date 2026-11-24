@@ -438,3 +438,46 @@ def test_parse_manifest_text_rejects_an_unknown_name():
     from fda_sbom.inputs.manifests import parse_manifest_text
     with pytest.raises(UnsupportedFormat, match="not a supported manifest"):
         parse_manifest_text("x", "setup.py")
+
+
+def _lock_v3(n):
+    return json.dumps({"lockfileVersion": 3, "packages": {"": {}, **{f"node_modules/p{i}": {"version": "1.0.0"}
+                                                                     for i in range(n)}}})
+
+
+def _lock_v1(n):  # n entries in all: one parent with n - 1 nested children
+    nested = {f"c{i}": {"version": "1"} for i in range(n - 1)}
+    return json.dumps({"lockfileVersion": 1, "dependencies": {"parent": {"version": "1", "dependencies": nested}}})
+
+
+def _cargo_n(n):
+    return "version = 3\n" + "".join(f'[[package]]\nname = "c{i}"\nversion = "1.0.0"\n' for i in range(n))
+
+
+@pytest.mark.parametrize("name,make", [
+    ("requirements.txt", lambda n: "".join(f"p{i}==1.0\n" for i in range(n))),
+    ("package-lock.json", _lock_v3), ("package-lock.json", _lock_v1), ("Cargo.lock", _cargo_n)])
+def test_manifest_at_the_limit_parses_and_one_over_is_refused_before_building(name, make, monkeypatch):
+    from fda_sbom.inputs import manifests
+    from fda_sbom.inputs.errors import ComponentLimitExceeded
+    assert len(manifests.parse_manifest_text(make(5), name, limit=5)) == 5
+    built = []
+    real = manifests._build
+    monkeypatch.setattr(manifests, "_build", lambda *a, **k: (built.append(1), real(*a, **k))[1])
+    with pytest.raises(ComponentLimitExceeded, match="^component limit exceeded$"):
+        manifests.parse_manifest_text(make(6), name, limit=5)
+    assert built == []  # nothing was built before the refusal
+
+
+def test_requirements_option_and_comment_lines_do_not_count_against_the_limit():
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    text = "# c\n--index-url https://x/simple\n\nflask==3.0\nrequests==2.31.0\n"
+    assert len(parse_manifest_text(text, "requirements.txt", limit=2)) == 2
+
+
+def test_no_limit_means_unlimited_and_limit_is_not_sticky():
+    from fda_sbom.inputs.errors import ComponentLimitExceeded
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    with pytest.raises(ComponentLimitExceeded):
+        parse_manifest_text("a==1\nb==1\n", "requirements.txt", limit=1)
+    assert len(parse_manifest_text("a==1\nb==1\n", "requirements.txt")) == 2

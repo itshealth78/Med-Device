@@ -146,3 +146,32 @@ def test_display_name_from_cpe_name():
     merged, _ = merge([comp("cpe:2.3:a:openssl:openssl:1.1.1k:*:*:*:*:*:*:*")])
     assert merged[0].name == "openssl"
     assert merged[0].version == "1.1.1k"
+
+
+# ---- separators collapse to one hyphen and are never deleted
+
+def test_separator_variants_dedupe_to_one_component():
+    merged, conflicts = merge([comp("Foo_Bar"), comp("foo.bar"), comp("foo-bar"), comp("FOO  BAR")])
+    assert len(merged) == 1 and conflicts == []
+
+
+def test_names_that_differ_only_in_where_the_hyphens_fall_stay_distinct():
+    merged, _ = merge([comp("pkg-1-10"), comp("pkg-11-0")])
+    assert len(merged) == 2
+    assert identity_key("pkg-1-10", None, []) != identity_key("pkg-11-0", None, [])
+
+
+def test_a_name_with_and_without_a_separator_is_distinct():
+    assert identity_key("lib-ssl", None, []) != identity_key("libssl", None, [])
+
+
+def test_twenty_thousand_generated_names_produce_no_false_merges():
+    names = [f"pkg-{i // 100}-{i % 100}" for i in range(10_000)] + [f"lib{i}-{i + 7}" for i in range(10_000)]
+    assert len(set(names)) == 20_000
+    merged, conflicts = merge([comp(n, "1.0") for n in names])
+    assert len(merged) == 20_000 and conflicts == []
+
+
+def test_purl_path_segments_use_the_same_separator_rule():
+    assert identity_key("x", None, ["pkg:pypi/Foo_Bar@1"]) == identity_key("foo-bar", None, [])
+    assert identity_key("x", None, ["pkg:npm/pkg-1-10@1"]) != identity_key("x", None, ["pkg:npm/pkg-11-0@1"])

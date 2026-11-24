@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.inputs.errors import ComponentLimitExceeded, UnsupportedFormat
 from fda_sbom.inputs.sanitize import MAX_INPUT, is_url, safe_identifier, scrub
 from fda_sbom.model import Component, Confidence, Hash, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
@@ -14,19 +14,28 @@ SOURCE = "existing_sbom"
 
 
 _UNIQUE: ContextVar[str] = ContextVar("sbom_unique", default="")
+_LIMIT: ContextVar[int | None] = ContextVar("sbom_limit", default=None)
 
 
-def parse_sbom_text(text: str, name: str, *, unique: str = "") -> list[Component]:
+def _require(count: int) -> None:
+    """Refuse before any Component is built when `count` entries exceed the budget."""
+    limit = _LIMIT.get()
+    if limit is not None and count > limit:
+        raise ComponentLimitExceeded
+
+
+def parse_sbom_text(text: str, name: str, *, unique: str = "", limit: int | None = None) -> list[Component]:
     """Parse already-read CycloneDX or SPDX JSON text; `name` is what provenance records as
     the source. `unique` is added to the placeholder names of nameless components so two files
-    never produce the same one. UnsupportedFormat unless it is a recognizable SBOM."""
+    never produce the same one. `limit` is the most components the caller can take: more raise
+    ComponentLimitExceeded before any is built. UnsupportedFormat unless it is a recognizable SBOM."""
     try:
         doc = json.loads(text)
     except (ValueError, RecursionError) as e:
         raise UnsupportedFormat(f"{name}: not readable JSON ({type(e).__name__})") from e
     if not isinstance(doc, dict):
         raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
-    token = _UNIQUE.set(unique)
+    token, limit_token = _UNIQUE.set(unique), _LIMIT.set(limit)
     try:
         if doc.get("bomFormat") == "CycloneDX":
             return _parse_cyclonedx(doc, name)
@@ -36,10 +45,11 @@ def parse_sbom_text(text: str, name: str, *, unique: str = "") -> list[Component
         raise UnsupportedFormat(f"{name}: malformed SBOM content ({type(e).__name__})") from e
     finally:
         _UNIQUE.reset(token)
+        _LIMIT.reset(limit_token)
     raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
 
 
-def parse_sbom(path: Path) -> list[Component]:
+def parse_sbom(path: Path, *, limit: int | None = None) -> list[Component]:
     """Parse a CycloneDX or SPDX JSON file. The file is untrusted: it is only
     read as data. Only a file that is not a recognizable SBOM raises
     UnsupportedFormat; a malformed item inside an SBOM becomes a flagged
@@ -49,7 +59,7 @@ def parse_sbom(path: Path) -> list[Component]:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise UnsupportedFormat(f"{path.name}: not readable JSON ({type(e).__name__})") from e
-    return parse_sbom_text(text, path.name)
+    return parse_sbom_text(text, path.name, limit=limit)
 
 
 def _str(value: object) -> str | None:
@@ -222,7 +232,9 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     ref_to_id: dict[str, str] = {}
     by_ref: dict[str, Component] = {}
-    for index, entry in enumerate(_flatten(doc.get("components"))):
+    entries = _flatten(doc.get("components"))
+    _require(len(entries))
+    for index, entry in enumerate(entries):
         raw = entry or {}
         redacted: set[str] = set()
         producer = None
@@ -282,6 +294,7 @@ def _parse_spdx(doc: dict, detail: str) -> list[Component]:
     packages = doc.get("packages")
     if packages is not None and not isinstance(packages, list):
         packages = [None]  # present but wrong-shaped: flagged placeholder
+    _require(len(_list(packages)))
     for index, entry in enumerate(_list(packages)):
         raw = _dict(entry)
         locators = []

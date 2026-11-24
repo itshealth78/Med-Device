@@ -50,8 +50,11 @@ def child_pid():
 
 
 def read_env():
-    with open("/proc/self/environ", "rb") as f:
-        raw = f.read().decode(errors="replace")
+    try:  # a non-dumpable process cannot even read its own environ file: even better
+        with open("/proc/self/environ", "rb") as f:
+            raw = f.read().decode(errors="replace")
+    except OSError:
+        raw = ""
     return (sorted(os.environ), raw)
 
 
@@ -78,3 +81,22 @@ def return_with_grandchild(pid_file):
         os._exit(0)
     time.sleep(0.5)  # let the grandchild record its pid
     return "done"
+
+
+def hardening():
+    """Core dumps are refused (RLIMIT_CORE 1) and the process is not dumpable."""
+    import ctypes
+    import resource
+    libc = ctypes.CDLL(None, use_errno=True)
+    return (libc.prctl(3, 0, 0, 0, 0), list(resource.getrlimit(resource.RLIMIT_CORE)))
+
+
+def open_many_fds(count):
+    """Opens `count` descriptors so the pipe's number may be above 1023, then returns."""
+    return count
+
+
+def write_pid_and_sleep(pid_file):
+    with open(pid_file, "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(600)

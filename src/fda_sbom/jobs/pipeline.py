@@ -16,7 +16,7 @@ from fda_sbom.enrich import enrich as enrich_module
 from fda_sbom.enrich.clients import KevClient, SupportClient, VulnClient
 from fda_sbom.gaps import Completeness, Gap
 from fda_sbom.inputs import ai_extract, cyclonedx_in, manifests, questionnaire, syft_adapter
-from fda_sbom.inputs.errors import LlmUnavailable, MissingApiKey, ScannerUnavailable, UnsupportedFormat
+from fda_sbom.inputs.errors import ComponentLimitExceeded, LlmUnavailable, MissingApiKey, ScannerUnavailable, UnsupportedFormat
 from fda_sbom.inputs.llm_clients import LlmClient
 from fda_sbom.inputs.questionnaire import Answer
 from fda_sbom.inputs.sanitize import safe_text
@@ -45,6 +45,7 @@ RESULT_VERSION = 1
 MAX_ANSWERS = 100
 MAX_UNKNOWN_ID_WARNINGS = 20
 MAX_COMPONENTS = 100_000  # per job, before merging
+ENRICH_CHUNK = 200  # components per heartbeat while enriching
 MAX_PARSE_BYTES = 20 * 1024 * 1024  # a manifest or SBOM larger than this is never read
 MAX_WALK_ENTRIES = 100_000
 MAX_WALK_DEPTH = 40
@@ -122,6 +123,10 @@ class _Run:
     job: JobRecord
     deps: Dependencies
     token: str
+    collected: int = 0  # components gathered so far in this run
+
+    def remaining(self) -> int:
+        return max(MAX_COMPONENTS - self.collected, 0)
 
     def beat(self) -> None:
         """Heartbeat; JobBusy if another run has taken the job over (this one must stop)."""
@@ -259,18 +264,23 @@ def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
         scanner_ok = True
         run.beat()
         try:
-            scanned = syft_adapter.scan_with_syft(dest, "source", deps.runner, deps.scan_timeout_s)
+            scanned = syft_adapter.scan_with_syft(dest, "source", deps.runner, deps.scan_timeout_s,
+                                                  detail=name, limit=run.remaining())
         except ScannerUnavailable:
             scanner_ok = False
         run.beat()
         files, truncated = _find_manifests(dest, deps.max_manifests_per_archive)
         from_manifests: list[Component] = []
-        parsed_files = failed_files = too_large = 0
+        parsed_files = failed_files = too_large = over_limit = 0
         for number, file in enumerate(files):
             try:
                 text = _read_text(file, None, "utf-8-sig")
-                from_manifests += manifests.parse_manifest_text(text, file.name, unique=f"u{upload.id}f{number}")
+                budget = run.remaining() - len(scanned) - len(from_manifests)
+                from_manifests += manifests.parse_manifest_text(text, file.name, unique=f"u{upload.id}f{number}",
+                                                                limit=max(budget, 0))
                 parsed_files += 1
+            except ComponentLimitExceeded:
+                over_limit += 1
             except _Failed as e:
                 if e.reason == "too_large":
                     too_large += 1
@@ -278,8 +288,6 @@ def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
                     failed_files += 1
             except Exception:
                 failed_files += 1
-            if len(scanned) + len(from_manifests) > MAX_COMPONENTS:
-                raise JobTooLarge(TOO_LARGE)
         if not scanner_ok:
             if parsed_files == 0:
                 raise _Failed("scanner_unavailable")
@@ -289,6 +297,9 @@ def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
         if too_large:
             warnings.append(f"{name}: {too_large} manifest file(s) in the source archive were larger than "
                             "the 20 MiB limit and were skipped")
+        if over_limit:
+            warnings.append(f"{name}: {over_limit} manifest file(s) in the source archive would exceed the "
+                            "job's component limit and were skipped")
         if truncated:
             warnings.append(f"{name}: the manifest search in the source archive was truncated at its safety limits")
         return _Parsed(scanned + from_manifests, warnings)
@@ -303,12 +314,14 @@ def _parse_manifest(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
         raise _Failed("unsupported_format")
     text = _read_text(path, upload.size, "utf-8-sig")
     return _Parsed(manifests.parse_manifest_text(text, name, detail=upload.display_name,
-                                                 unique=f"u{upload.id}"), [])
+                                                 unique=f"u{upload.id}",
+                                                 limit=run.remaining()), [])
 
 
 def _parse_sbom(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
     text = _read_text(path, upload.size, "utf-8")
-    return _Parsed(cyclonedx_in.parse_sbom_text(text, upload.display_name, unique=f"u{upload.id}"), [])
+    return _Parsed(cyclonedx_in.parse_sbom_text(text, upload.display_name, unique=f"u{upload.id}",
+                                                       limit=run.remaining()), [])
 
 
 def _parse_document(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
@@ -333,7 +346,8 @@ def _parse_document(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
         raise _Failed("unreadable")
     _, text, read_warnings = reply
     try:
-        components, warnings = ai_extract.extract_components_with_warnings(text, upload.display_name, deps.llm)
+        components, warnings = ai_extract.extract_components_with_warnings(text, upload.display_name, deps.llm,
+                                                                       unique=f"u{upload.id}")
     except (LlmUnavailable, MissingApiKey):
         raise _Failed("llm_unavailable") from None
     return _Parsed(components, list(read_warnings) + list(warnings))
@@ -357,8 +371,8 @@ def _parse_upload(run: _Run, upload: UploadRecord) -> _Parsed:
         if kind == InputKind.existing_sbom:
             return _parse_sbom(run, upload, path)
         if kind in (InputKind.container, InputKind.binary):
-            return _Parsed(syft_adapter.scan_with_syft(path, kind.value, run.deps.runner,
-                                                       run.deps.scan_timeout_s), [])
+            return _Parsed(syft_adapter.scan_with_syft(path, kind.value, run.deps.runner, run.deps.scan_timeout_s,
+                                                       detail=upload.display_name, limit=run.remaining()), [])
         if kind == InputKind.source_archive:
             return _parse_archive(run, upload, path)
         return _parse_document(run, upload, path)
@@ -366,6 +380,8 @@ def _parse_upload(run: _Run, upload: UploadRecord) -> _Parsed:
         raise _Failed("unsupported_format") from None
     except ScannerUnavailable:
         raise _Failed("scanner_unavailable") from None
+    except ComponentLimitExceeded:  # a direct upload past the job's component budget
+        raise JobTooLarge(TOO_LARGE) from None
 
 
 def _parsed_blob(upload: UploadRecord) -> str:
@@ -466,24 +482,28 @@ def _stage(name: str, func, *args):
         raise PipelineFailed(name)
 
 
-def _run(run: _Run) -> tuple[PipelineResult, list[int]]:
+def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]:
     store, job, deps = run.store, run.job, run.deps
     components: list[Component] = []
     warnings: list[str] = []
     outcomes: list[UploadOutcome] = []
     kinds: set[str] = set()
     purgeable: list[int] = []
+    if stale_failures:
+        warnings.append(f"{stale_failures} leftover extraction director(ies) from an earlier run could not be removed")
     for upload in store.list_uploads(job.id, job.owner_id):
         outcome, parsed, cached = _process(run, upload)
         outcomes.append(outcome)
         components += parsed.components
-        if len(components) > MAX_COMPONENTS:
+        run.collected = len(components)
+        if run.collected > MAX_COMPONENTS:
             raise JobTooLarge(TOO_LARGE)
         warnings += parsed.warnings
         if outcome.status == "parsed":
             kinds.add(upload.kind.value)
         if cached and not upload.purged:
             purgeable.append(upload.id)
+    parsed = None  # the loop variable would keep the last upload's components alive
 
     answers, valid = _read_answers(store, job.id, job.owner_id)
     if not valid:
@@ -502,7 +522,20 @@ def _run(run: _Run) -> tuple[PipelineResult, list[int]]:
         warnings += unknown_warnings
 
     merged, conflicts = _stage("merge", normalize.merge, components)
-    enriched = _stage("enrich", enrich_module.enrich, merged, deps.vuln, deps.kev, deps.support, deps.today)
+    del components  # the parsed copies are not needed again: peak memory is what bounds the job size
+    def enrich_in_chunks(pending: list):
+        # components are enriched independently: chunks keep the order, share the clients (and so
+        # their caches) and let the run heartbeat, and notice being superseded, between chunks.
+        # Each chunk's inputs are released as soon as their enriched copies exist.
+        out: list[Component] = []
+        for start in range(0, len(pending), ENRICH_CHUNK):
+            run.beat()
+            chunk = pending[start:start + ENRICH_CHUNK]
+            out += enrich_module.enrich(chunk, deps.vuln, deps.kev, deps.support, deps.today)
+            pending[start:start + ENRICH_CHUNK] = [None] * len(chunk)
+        return out
+    enriched = _stage("enrich", enrich_in_chunks, merged)
+    del merged
 
     def apply_overlay():
         return review.apply_overlay(enriched, review.load_overlay(store, job.id, job.owner_id))
@@ -532,8 +565,9 @@ def run_pipeline(store: JobStore, job_id: str, owner_id: str, deps: Dependencies
     job = store.get_job(job_id, owner_id)
     token = store.begin_run(job_id, owner_id)
     try:
-        store.clear_work(job_id, owner_id)  # leftovers of a crashed run
-        result, purgeable = _run(_Run(store, job, deps, token))
+        # leftovers of dead runs (the lock is ours, so nobody owns them); a failure is a warning
+        stale_failures = store.clear_stale_work(job_id, owner_id, token)
+        result, purgeable = _run(_Run(store, job, deps, token), stale_failures)
         store.write_result(job_id, owner_id, RESULT_BLOB, _dump(result), run_token=token)
         if not job.keep_source:
             store.purge_source_archives(job_id, owner_id, purgeable, run_token=token)
@@ -547,18 +581,49 @@ def run_pipeline(store: JobStore, job_id: str, owner_id: str, deps: Dependencies
 
 # ------------------------------------------------------------ persistence
 
-def _dump(result: PipelineResult) -> bytes:
-    data = {
+class _Stream:
+    """A JSON array written item by item, so a result of 100,000 components is never held as
+    one huge tree of dicts next to the components themselves."""
+
+    def __init__(self, items):
+        self.items = items
+
+
+def _put(out: bytearray, value) -> None:
+    if isinstance(value, _Stream):
+        out += b"["
+        for number, item in enumerate(value.items):
+            if number:
+                out += b", "
+            out += json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        out += b"]"
+    elif isinstance(value, dict) and any(isinstance(v, (_Stream, dict)) for v in value.values()):
+        out += b"{"
+        for number, key in enumerate(sorted(value)):
+            if number:
+                out += b", "
+            out += json.dumps(key).encode() + b": "
+            _put(out, value[key])
+        out += b"}"
+    else:
+        out += json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+
+def _dump(result: PipelineResult) -> bytearray:
+    document = result.document.model_dump(mode="json", exclude={"components"})
+    document["components"] = _Stream(c.model_dump(mode="json") for c in result.document.components)
+    out = bytearray()
+    _put(out, {
         "version": RESULT_VERSION,
-        "document": result.document.model_dump(mode="json"),
-        "gaps": [g.model_dump(mode="json") for g in result.gaps],
+        "document": document,
+        "gaps": _Stream(g.model_dump(mode="json") for g in result.gaps),
         "conflicts": [dataclasses.asdict(c) for c in result.conflicts],
         "completeness": result.completeness.model_dump(mode="json"),
         "warnings": list(result.warnings),
         "local_patch_notes": list(result.local_patch_notes),
         "outcomes": [{**dataclasses.asdict(o), "kind": o.kind.value} for o in result.outcomes],
-    }
-    return json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    })
+    return out
 
 
 def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult | None:

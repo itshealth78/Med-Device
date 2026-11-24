@@ -1,3 +1,4 @@
+import ctypes
 import importlib
 import io
 import math
@@ -27,6 +28,8 @@ MAX_RESULT_BYTES = 32 * 1024 * 1024
 KILL_GRACE_S = 2.0
 _MIB = 1024 * 1024
 _HEADER = struct.Struct(">Q")
+_PR_SET_PDEATHSIG = 1
+_PR_SET_DUMPABLE = 4
 _ENV_KEYS = ("PATH", "LANG", "LC_ALL", "PYTHONHASHSEED")
 _BOOT = ("import sys,pickle;b=pickle.load(sys.stdin.buffer);sys.path[:0]=b['path'];"
          "import fda_sbom.jobs.isolation as i;i._child_main(b)")
@@ -60,16 +63,30 @@ def _address_space_mib() -> int:
         return 0
 
 
+def _harden_child(parent_pid: int) -> None:
+    """No core dump (a piped core handler such as apport would write the child's memory, customer
+    text included, to disk: RLIMIT_CORE of 1 makes the kernel refuse a piped core and
+    non-dumpable stops any dump), and die with the parent."""
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError
+    if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError
+    if os.getppid() != parent_pid:  # the parent died before the signal was armed
+        raise OSError
+
+
 def _child_main(spec: dict) -> None:
     """Runs in the child after its bootstrap. Any failure is a silent non-zero exit."""
     try:
+        _harden_child(spec["ppid"])
         func = getattr(importlib.import_module(spec["module"]), spec["name"])
         # the budget is on top of what the interpreter and the imported modules already map
         limit = (_address_space_mib() + spec["memory_mb"]) * _MIB
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         cpu = int(time.process_time()) + spec["cpu_s"]
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core dump of customer data
         data = pickle.dumps(func(*spec["args"]), protocol=pickle.HIGHEST_PROTOCOL)
         with os.fdopen(spec["fd"], "wb") as out:
             out.write(_HEADER.pack(len(data)))
@@ -94,10 +111,12 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 
 def _read_exact(fd: int, count: int, deadline: float) -> bytes:
+    poller = select.poll()  # not select(): that fails for descriptors numbered 1024 and up
+    poller.register(fd, select.POLLIN)
     chunks: list[bytes] = []
     while count:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+        if remaining <= 0 or not poller.poll(math.ceil(remaining * 1000)):
             raise IsolationTimeout(TIMED_OUT)
         chunk = os.read(fd, min(count, _MIB))
         if not chunk:  # the child ended without a complete answer
@@ -123,7 +142,7 @@ def run_isolated(func: Callable, args: tuple, *, timeout_s: float, memory_mb: in
     try:
         try:
             spec = {"path": [p for p in sys.path if p], "module": module, "name": name, "args": tuple(args),
-                    "fd": write_fd, "memory_mb": int(memory_mb), "cpu_s": math.ceil(timeout_s) + 1}
+                    "fd": write_fd, "ppid": os.getpid(), "memory_mb": int(memory_mb), "cpu_s": math.ceil(timeout_s) + 1}
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-c", _BOOT], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, env=_environment(), cwd="/", pass_fds=(write_fd,),

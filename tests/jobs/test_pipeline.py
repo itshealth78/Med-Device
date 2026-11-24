@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import os
 import subprocess
 import threading
@@ -815,7 +816,8 @@ def test_a_job_with_more_components_than_the_cap_fails_and_keeps_everything(stor
     run(store, job, deps)
     before = store.read_result(job, "alice", "result.json")
     arch = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
-    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 3)
+    add(store, job, "requirements.txt", b"zlib==1.3.1\nsix==1.16.0\n", InputKind.manifest)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 3)  # 2 + the scanner's 1 leave no room for 2 more
     with pytest.raises(JobTooLarge, match="^job too large$"):
         run(store, job, deps)
     assert store.read_result(job, "alice", "result.json") == before
@@ -832,11 +834,12 @@ def test_run_lock_is_released_after_job_too_large(store, job, deps, monkeypatch)
     assert names(run(store, job, deps)) == ["flask", "requests"]
 
 
-def test_archive_with_more_manifest_components_than_the_cap_is_job_too_large(store, job, make_deps, monkeypatch):
+def test_archive_manifest_over_the_budget_is_skipped_with_a_warning(store, job, make_deps, monkeypatch):
     add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
-    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 1)
-    with pytest.raises(JobTooLarge):
-        run(store, job, make_deps(runner=FakeRunner(error=FileNotFoundError())))
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 2)  # the scanner's one component leaves room for one
+    result = run(store, job, make_deps())
+    assert names(result) == ["busybox"]
+    assert any("1 manifest file(s)" in w and "component limit" in w for w in result.warnings)
     assert work_entries(store, job) == []
 
 
@@ -1058,3 +1061,203 @@ def test_unreadable_answers_file_warns_instead_of_looking_unsaved(store, job, de
     result = run(store, job, deps)
     assert any("could not be read" in w for w in result.warnings)
     assert "questionnaire" not in result.document.generation_context
+
+
+# ================================================================ fix round 2
+
+_PARSE_PROBE = r"""
+import json, resource, sys, time
+sys.path[:0] = [sys.argv[1]]
+from fda_sbom.inputs import cyclonedx_in, manifests
+from fda_sbom.inputs.errors import ComponentLimitExceeded
+kind = sys.argv[2]
+if kind == "requirements":
+    text = "".join("p%d==1.0\n" % i for i in range(145_000))
+    parse = lambda: manifests.parse_manifest_text(text, "requirements.txt", limit=100_000)
+else:
+    text = '{"bomFormat":"CycloneDX","components":[' + ",".join(["{}"] * 349_000) + "]}"
+    parse = lambda: cyclonedx_in.parse_sbom_text(text, "x.json", limit=100_000)
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+start = time.monotonic()
+try:
+    parse()
+    outcome = "parsed"
+except ComponentLimitExceeded:
+    outcome = "limit"
+print(json.dumps({"outcome": outcome, "bytes": len(text), "seconds": time.monotonic() - start,
+                  "delta_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base) / 1024}))
+"""
+
+
+def _probe(kind):
+    import subprocess as sp
+    import sys
+    out = sp.run([sys.executable, "-c", _PARSE_PROBE, str(Path(__file__).parents[2] / "src"), kind],
+                 capture_output=True, text=True, check=True, timeout=120).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("kind", ["requirements", "cyclonedx"])
+def test_a_one_mib_file_of_countless_entries_is_refused_fast_and_cheaply(kind):
+    result = _probe(kind)
+    assert result["outcome"] == "limit" and 0.9 * 2**20 < result["bytes"] < 2.5 * 2**20, result
+    assert result["seconds"] < 2 and result["delta_mb"] < 150, result
+
+
+def test_upload_exactly_at_the_remaining_budget_succeeds_and_one_over_fails(store, job, deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 5)
+    add(store, job, "requirements.txt", b"a==1\nb==1\nc==1\n", InputKind.manifest)
+    sbom = lambda n: json.dumps({"bomFormat": "CycloneDX", "components": [{"name": f"s{i}"} for i in range(n)]}).encode()
+    add(store, job, "ok.json", sbom(2), InputKind.existing_sbom)
+    assert len(run(store, job, deps).document.components) == 5  # 3 + 2 = exactly the budget
+    add(store, job, "over.json", sbom(1), InputKind.existing_sbom)
+    with pytest.raises(JobTooLarge, match="^job too large$"):
+        run(store, job, deps)
+
+
+def test_syft_output_over_the_budget_is_job_too_large(store, job, deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 0)
+    add(store, job, "image.tar", b"data", InputKind.container)
+    with pytest.raises(JobTooLarge):
+        run(store, job, deps)
+
+
+_PIPELINE_PROBE = r"""
+import json, resource, sys, time, tempfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from fda_sbom.jobs import InputKind, JobStore
+from fda_sbom.jobs.pipeline import Dependencies, run_pipeline
+class Vuln:
+    def lookup(self, i, v): return []
+class Kev:
+    def is_known_exploited(self, i): return False
+class Support:
+    def lookup(self, n, v): return None
+entry = '"node_modules/pkg%d":{"version":"1.%d.0","resolved":"https://registry.example/p/%d.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}'
+parts, total, i = [], 0, 0
+while total < 15 * 1024 * 1024:
+    e = entry % (i, i % 100, i); parts.append(e); total += len(e) + 1; i += 1
+body = ('{"lockfileVersion":3,"packages":{"":{},' + ",".join(parts) + '}}').encode()
+del parts
+store = JobStore(Path(tempfile.mkdtemp()) / "data")
+job = store.create_job("a", "Pump", "1")
+store.add_upload(job, "a", "package-lock.json", body, InputKind.manifest)
+del body
+deps = Dependencies(Vuln(), Kev(), Support(), None, None, date(2026, 11, 23),
+                    lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+start = time.monotonic()
+result = run_pipeline(store, job, "a", deps)
+print(json.dumps({"components": len(result.document.components), "seconds": time.monotonic() - start,
+                  "delta_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base) / 1024}))
+"""
+
+
+@pytest.mark.slow
+def test_the_whole_pipeline_on_a_15_mib_package_lock_stays_within_memory():
+    import subprocess as sp
+    import sys
+    out = sp.run([sys.executable, "-c", _PIPELINE_PROBE, str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)],
+                 capture_output=True, text=True, check=True, timeout=600).stdout
+    result = json.loads(out.strip().splitlines()[-1])
+    print(result)
+    assert result["components"] > 70_000 and result["delta_mb"] < 700, result
+
+
+# ---------------------------------------------------------------- the rest
+
+def test_documents_with_the_same_display_name_keep_distinct_placeholders(store, job, make_deps):
+    reply = json.dumps([{"name": "", "version": "3.0.13", "producer": "OpenSSL Project"}])
+    add(store, job, "notes.txt", DOC.encode(), InputKind.document)
+    add(store, job, "notes.txt", DOC.encode(), InputKind.document)
+    result = run(store, job, make_deps(llm=FakeLlm(reply)))
+    placeholders = [c.name for c in result.document.components]
+    assert len(placeholders) == 2 and len(set(placeholders)) == 2, placeholders
+    assert all(n.startswith("unnamed-notes-u") for n in placeholders)
+    assert {p.detail for c in result.document.components for p in c.provenance} == {"notes.txt"}
+
+
+def test_no_provenance_or_result_text_shows_a_stored_name(store, job, make_deps):
+    add(store, job, "image.tar", b"data", InputKind.container)
+    add(store, job, "fw.bin", b"data", InputKind.binary)
+    add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    add(store, job, "notes.txt", DOC.encode(), InputKind.document)
+    run(store, job, make_deps())
+    blob = store.read_result(job, "alice", "result.json").decode()
+    assert not re.search(r"\b\d{4}-[A-Za-z]", blob) and "0001" not in blob.replace("00010", "")
+    for name in ("image.tar", "fw.bin", "src.zip"):
+        assert f'"detail": "{name}"' in blob
+
+
+def test_stale_lock_with_a_start_time_in_the_future_is_taken_over(store, job, clock):
+    store.begin_run(job, "alice")
+    clock.t -= timedelta(seconds=1801)  # the clock moved backwards
+    store.begin_run(job, "alice")
+
+
+def test_lock_started_slightly_in_the_future_is_still_held(store, job, clock):
+    store.begin_run(job, "alice")
+    clock.t -= timedelta(seconds=100)
+    with pytest.raises(JobBusy):
+        store.begin_run(job, "alice")
+
+
+def test_enrichment_runs_in_chunks_with_a_heartbeat_before_each(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", b"".join(f"p{i}==1.0\n".encode() for i in range(450)), InputKind.manifest)
+    events = []
+    real_enrich = pipeline.enrich_module.enrich
+    real_touch = JobStore.touch_run
+    monkeypatch.setattr(pipeline.enrich_module, "enrich",
+                        lambda comps, *a: (events.append(("enrich", len(comps))), real_enrich(comps, *a))[1])
+    monkeypatch.setattr(JobStore, "touch_run", lambda self, *a: (events.append(("beat",)), real_touch(self, *a))[1])
+    result = run(store, job, deps)
+    sizes = [e[1] for e in events if e[0] == "enrich"]
+    assert sizes == [200, 200, 50] and len(result.document.components) == 450
+    for index, event in enumerate(events):
+        if event[0] == "enrich":
+            assert events[index - 1] == ("beat",)
+
+
+def test_enrichment_chunks_keep_component_order(store, job, deps):
+    add(store, job, "requirements.txt", b"".join(f"p{i}==1.0\n".encode() for i in range(450)), InputKind.manifest)
+    ids = [c.id for c in run(store, job, deps).document.components]
+    assert ids == [f"p{i}" for i in range(450)]
+
+
+def test_a_superseded_run_stops_between_enrich_chunks(store, job, deps, clock, monkeypatch):
+    add(store, job, "requirements.txt", b"".join(f"p{i}==1.0\n".encode() for i in range(450)), InputKind.manifest)
+    calls = []
+    real = pipeline.enrich_module.enrich
+
+    def takeover(comps, *a):
+        calls.append(len(comps))
+        if len(calls) == 1:
+            clock.t += timedelta(seconds=1800)
+            store.begin_run(job, "alice")
+        return real(comps, *a)
+    monkeypatch.setattr(pipeline.enrich_module, "enrich", takeover)
+    with pytest.raises(JobBusy, match="^run superseded$"):
+        run(store, job, deps)
+    assert calls == [200] and store.read_result(job, "alice", "result.json") is None
+
+
+def test_run_start_removes_only_other_workdirs_and_a_failed_removal_is_a_warning(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    work = store.work_dir(job, "alice")
+    (work / "0007").mkdir()
+    (work / "0007" / "old.txt").write_text("old")
+    (work / ("a" * 32)).mkdir()
+    (work / "stray-file").write_text("x")
+    real = store_module._remove_tree
+
+    def flaky(path):
+        if path.name == "a" * 32:
+            raise JobError("job storage error")
+        return real(path)
+    monkeypatch.setattr(store_module, "_remove_tree", flaky)
+    result = run(store, job, deps)
+    assert sorted(p.name for p in work.iterdir()) == ["a" * 32]
+    assert "1 leftover extraction director(ies) from an earlier run could not be removed" in result.warnings
+    assert names(result) == ["flask", "requests"]

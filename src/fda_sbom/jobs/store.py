@@ -551,6 +551,29 @@ class JobStore:
         except OSError:
             raise JobError(STORAGE) from None
 
+    @_guarded
+    def clear_stale_work(self, job_id: str, owner_id: str, keep_token: str) -> int:
+        """Remove every entry of <job>/work except the one named `keep_token`: once the run lock
+        is ours nobody owns them. A removal that fails is counted, not raised."""
+        work = self.work_dir(job_id, owner_id)
+        keep, failed = self._token(keep_token), 0
+        try:
+            names = [e.name for e in os.scandir(work)]
+        except OSError:
+            return 1
+        for name in names:
+            if name == keep:
+                continue
+            path = work / name
+            try:
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink()
+                else:
+                    _remove_tree(path)
+            except (OSError, JobError):
+                failed += 1
+        return failed
+
     # ------------------------------------------------------------- run lock
 
     @staticmethod
@@ -562,8 +585,10 @@ class JobStore:
     def _active(self, job: sqlite3.Row) -> bool:
         """True while a run holds the lock and has been heard from within the TTL."""
         started = _time(job["run_started"])
-        return bool(job["running"]) and started is not None and \
-            datetime.fromisoformat(self._stamp()) - started < self._run_ttl
+        if not job["running"] or started is None:
+            return False
+        # a timestamp further in the future than the ttl means the clock went backwards: stale
+        return -self._run_ttl <= datetime.fromisoformat(self._stamp()) - started < self._run_ttl
 
     @_guarded
     def begin_run(self, job_id: str, owner_id: str) -> str:
@@ -622,7 +647,7 @@ class JobStore:
         return name
 
     @_guarded
-    def write_result(self, job_id: str, owner_id: str, name: str, data: bytes, *,
+    def write_result(self, job_id: str, owner_id: str, name: str, data: bytes | bytearray, *,
                      run_token: str | None = None) -> None:
         """Atomically replace <job>/results/<name>: a temp file in the same directory is
         written, synced and renamed over the target, so a reader or a crash sees the old
@@ -638,7 +663,7 @@ class JobStore:
                     raise JobLocked(LOCKED)
                 if run_token is not None and not self._held(job, self._token(run_token)):
                     raise JobBusy(SUPERSEDED)
-                if not isinstance(data, bytes):
+                if not isinstance(data, (bytes, bytearray)):
                     raise ValueError("result data must be bytes")
                 if len(data) > MAX_RESULT_BYTES:
                     raise ResultTooLarge(RESULT_TOO_LARGE)

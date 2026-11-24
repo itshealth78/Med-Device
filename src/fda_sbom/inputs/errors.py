@@ -15,3 +15,12 @@ class LlmUnavailable(Exception):
 
 class MissingApiKey(Exception):
     """The API key for the selected LLM provider is not set in the environment."""
+
+
+class ComponentLimitExceeded(Exception):
+    """The input holds more components than the caller's budget allows. Raised BEFORE the
+    components are built, so a hostile file cannot consume memory in proportion to its
+    entry count. Constant message; never an UnsupportedFormat (the file may be valid)."""
+
+    def __init__(self):
+        super().__init__("component limit exceeded")

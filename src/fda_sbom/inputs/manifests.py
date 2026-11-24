@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import quote
 
-from fda_sbom.inputs.errors import UnsupportedFormat
+from fda_sbom.inputs.errors import ComponentLimitExceeded, UnsupportedFormat
 from fda_sbom.inputs.sanitize import safe_text
 from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, UnknownInfo
 from fda_sbom.normalize import identity_key
@@ -24,13 +24,24 @@ _PARSERS = {
 }
 # makes the placeholder name of a nameless entry unique across uploads (set per parse call)
 _UNIQUE: ContextVar[str] = ContextVar("manifest_unique", default="")
+# the caller's component budget for the current parse (None: unlimited)
+_LIMIT: ContextVar[int | None] = ContextVar("manifest_limit", default=None)
 
 
-def parse_manifest_text(text: str, name: str, *, detail: str | None = None, unique: str = "") -> list[Component]:
+def _require(count: int) -> None:
+    """Refuse before any Component is built when `count` entries exceed the budget."""
+    limit = _LIMIT.get()
+    if limit is not None and count > limit:
+        raise ComponentLimitExceeded
+
+
+def parse_manifest_text(text: str, name: str, *, detail: str | None = None, unique: str = "",
+                        limit: int | None = None) -> list[Component]:
     """Parse already-read manifest text. `name` selects the format (requirements.txt,
     package-lock.json or Cargo.lock); `detail` is what provenance records as the source
     (default: name); `unique` is added to placeholder names of nameless entries so two
-    files never produce the same one. UnsupportedFormat for an unknown name or bad content."""
+    files never produce the same one. `limit` is the most components the caller can take: more
+    raise ComponentLimitExceeded before any is built. UnsupportedFormat for an unknown name or bad content."""
     factory = _PARSERS.get(name)
     detail = name if detail is None else detail
     if factory is None:
@@ -38,11 +49,12 @@ def parse_manifest_text(text: str, name: str, *, detail: str | None = None, uniq
     parser = factory()
     if not text.strip():
         return []
-    token = _UNIQUE.set(unique)
+    token, limit_token = _UNIQUE.set(unique), _LIMIT.set(limit)
     try:
         parsed = parser(text, detail)
     finally:
         _UNIQUE.reset(token)
+        _LIMIT.reset(limit_token)
     keys = {identity_key(c.name, None, c.identifiers) for c, _ in parsed}
     for comp, dep_names in parsed:
         targets = [k for k in (_dep_key(parser, n) for n in dep_names) if k in keys]
@@ -152,10 +164,13 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
         buf = ""
     if buf:
         logical.append(buf)
+    lines: list[str] = []
     for line in logical:
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
-        if not line:
-            continue
+        if line and not (not _INCLUDE.match(line) and _OPTION.match(line)):
+            lines.append(line)
+    _require(len(lines))  # every remaining line becomes exactly one component
+    for line in lines:
         include = _INCLUDE.match(line)
         if include:
             # the included file's components are unknown unless it is uploaded too
@@ -165,8 +180,6 @@ def _parse_requirements(text: str, detail: str) -> list[_Parsed]:
             out.append((_build("pypi", None, None, "version not stated in the source", detail,
                                len(out), f"included file {safe_text(target)} not part of this upload"), []))
             continue
-        if _OPTION.match(line):
-            continue  # pure configuration options are not components
         line = re.split(r"\s+--|;", line, maxsplit=1)[0].strip()  # --hash options, markers
         match = _REQUIREMENT.match(line)
         rest = match.group(2) if match else ""
@@ -189,6 +202,22 @@ def _npm_name(key: str, entry: dict) -> str | None:
         return name
     marker = "node_modules/"
     return key.rpartition(marker)[2] or None if marker in key else None
+
+
+def _count_nested(dependencies: dict) -> int:
+    """Entries of a v1 lockfile (nested "dependencies"), counted without building any."""
+    total = 0
+    stack = [dependencies]
+    while stack:
+        level = stack.pop()
+        total += len(level)
+        for entry in level.values():
+            nested = entry.get("dependencies") if isinstance(entry, dict) else None
+            if isinstance(nested, dict):
+                stack.append(nested)
+            elif nested is not None:
+                total += 1
+    return total
 
 
 def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
@@ -214,6 +243,7 @@ def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
         packages = doc["packages"]
         if not isinstance(packages, dict):
             return [(_flagged("npm", detail, 0), [])]
+        _require(len(packages) - ("" in packages))
         for key, entry in packages.items():
             if key == "":
                 continue  # the project itself, not a dependency
@@ -224,6 +254,7 @@ def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
         # Iterative walk so nesting depth cannot exhaust the stack.
         if not isinstance(doc["dependencies"], dict):
             return [(_flagged("npm", detail, 0), [])]
+        _require(_count_nested(doc["dependencies"]))
         stack = list(reversed(doc["dependencies"].items()))
         while stack:
             name, entry = stack.pop()
@@ -248,6 +279,7 @@ def _parse_cargo_lock(text: str, detail: str) -> list[_Parsed]:
     packages = doc.get("package", [])
     if not isinstance(packages, list):
         return [(_flagged("cargo", detail, 0), [])]
+    _require(len(packages))
     out: list[_Parsed] = []
     for entry in packages:
         if not isinstance(entry, dict):
