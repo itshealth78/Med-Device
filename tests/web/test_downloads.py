@@ -59,7 +59,7 @@ def test_formats_parse_and_carry_the_headers(app):
 def test_the_report_has_its_own_strict_csp_and_the_others_keep_the_global_one(app):
     client, job, _ = analysed(app)
     assert client.get(f"/jobs/{job}/download/report").headers["content-security-policy"] == REPORT_CSP
-    assert REPORT_CSP == "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+    assert REPORT_CSP == "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; frame-ancestors 'none'"
     for fmt in ("cyclonedx", "spdx"):
         assert client.get(f"/jobs/{job}/download/{fmt}").headers["content-security-policy"] == CSP
     assert client.get(f"/jobs/{job}").headers["content-security-policy"] == CSP
@@ -70,11 +70,14 @@ def test_a_route_cannot_loosen_the_csp_beyond_the_report_policy(app):
     from starlette.responses import Response
     router = APIRouter()
 
-    @router.get("/loose")
-    async def loose():
-        return Response("x", headers={"Content-Security-Policy": "default-src *"})
+    near = {"/loose": "default-src *", "/prefix": REPORT_CSP + "; script-src *",
+            "/miss": "default-src 'none'; script-src *", "/dropped": REPORT_CSP.replace("; frame-ancestors 'none'", "")}
+    for path, policy in near.items():
+        router.add_api_route(path, (lambda p: lambda: Response("x", headers={"Content-Security-Policy": p}))(policy))
     app.include_router(router)
-    assert signed_in(app).get("/loose").headers["content-security-policy"] == CSP
+    client = signed_in(app)
+    for path in near:
+        assert client.get(path).headers["content-security-policy"] == CSP, path
 
 
 def test_downloads_match_the_stored_result(app):

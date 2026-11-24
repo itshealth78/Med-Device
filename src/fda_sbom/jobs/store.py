@@ -711,6 +711,26 @@ class JobStore:
                 raise JobBusy(SUPERSEDED)
 
     @_guarded
+    def release_orphaned_runs(self) -> int:
+        """Startup only, with no run alive in this process (a second instance on the same data dir would
+        break its running jobs): clear the run lock of every open job that holds one and remove its
+        extracted work. A killed process leaves the lock set until the TTL; this frees it at once.
+        Results, review data and finalized jobs are never touched. Returns how many locks were released."""
+        with self._conn() as conn:
+            rows = conn.execute("SELECT id, owner_id FROM jobs WHERE running = 1 AND status = 'open'").fetchall()
+        released = 0
+        for row in rows:
+            try:
+                self.clear_work(row["id"], row["owner_id"])
+            except JobError:  # the leftovers stay; the lock is still released
+                pass
+            with self._conn(write=True) as conn:
+                done = conn.execute("UPDATE jobs SET running = 0, run_started = NULL, run_token = NULL"
+                                    " WHERE id = ? AND running = 1 AND status = 'open'", (row["id"],))
+                released += done.rowcount
+        return released
+
+    @_guarded
     def run_status(self, job_id: str, owner_id: str) -> Literal["idle", "running"]:
         """Read-only: "running" while a run holds the lock and was heard from within the TTL (the same
         test begin_run uses), else "idle". JobNotFound for an unknown or foreign job."""

@@ -29,6 +29,9 @@ class WebConfig:
     # Analyses run in a bounded in-process pool; a request beyond it gets 503 (no queue). Each run holds one
     # job's parsed input and result in memory, so size this to the host.
     concurrent_runs: int = 2
+    # Full result loads (job page, downloads) each parse a result of up to 32 MiB into memory (about 50x
+    # that at peak); a request beyond this gets 503. Size to the host's memory.
+    concurrent_result_loads: int = 2
     upload_wait_seconds: float = 10.0  # a request waits this long for a slot, then gets 503
     upload_timeout_seconds: float = 900.0  # a slot is never held longer than this (slow-body attack)
     allow_registration: bool = False  # open registration has no email verification: opt in only
@@ -73,6 +76,7 @@ class WebConfig:
                 trusted_proxy_count=int(env.get("FDA_SBOM_TRUSTED_PROXY_COUNT", "1")),
                 max_upload_bytes=int(env.get("FDA_SBOM_MAX_UPLOAD_BYTES", str(100 * MIB))),
                 concurrent_runs=int(env.get("FDA_SBOM_CONCURRENT_RUNS", "2")),
+                concurrent_result_loads=int(env.get("FDA_SBOM_CONCURRENT_RESULT_LOADS", "2")),
             )
         except ValueError:
             raise ConfigError(BAD_CONFIG) from None
@@ -85,6 +89,7 @@ class WebConfig:
         if self.behind_proxy and self.trusted_proxy_count < 1:
             raise ConfigError(BAD_CONFIG)
         if min(self.max_upload_bytes, self.max_request_bytes, self.concurrent_uploads, self.concurrent_runs,
+               self.concurrent_result_loads,
                self.session_idle_minutes, self.session_absolute_hours, self.max_jobs_per_user,
                self.max_bytes_per_user) < 1:
             raise ConfigError(BAD_CONFIG)

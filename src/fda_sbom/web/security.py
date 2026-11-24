@@ -31,7 +31,7 @@ CSP = ("default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 
        "base-uri 'none'; frame-ancestors 'none'")
 # The one policy a route may set for itself (the HTML report): no script, no network, sandboxed even
 # if opened inline. The middleware keeps a downstream CSP only when it is exactly this string.
-REPORT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+REPORT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; frame-ancestors 'none'"
 PERMISSIONS = ("accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), "
                "microphone=(), payment=(), usb=()")
 
@@ -125,6 +125,7 @@ class WebDeps:
     now: Any
     deps_factory: Any = None  # builds pipeline Dependencies for each run
     runs: Any = None  # runs.RunPool
+    loads: Any = None  # UploadGate bounding full result loads (memory)
     xff_warned: float = float("-inf")  # when the last missing-X-Forwarded-For warning was logged
 
     @property

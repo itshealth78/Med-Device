@@ -1169,3 +1169,44 @@ def test_purged_uploads_no_longer_count_against_the_owner_byte_quota(store):
     store.purge_source_archives(job, "alice")
     store.add_upload(job, "alice", "m.txt", b"y" * 20, InputKind.manifest, max_owner_bytes=100)
     assert store.owner_usage("alice") == (1, 20)
+
+
+# ------------------------------------------------------- orphaned run locks
+
+def _running_flags(store, job):
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(store._db)) as conn:
+        return conn.execute("SELECT running, run_started, run_token FROM jobs WHERE id = ?", (job,)).fetchone()
+
+
+def test_release_orphaned_runs_frees_locks_and_work_but_nothing_else(store):
+    running = store.create_job("alice", "d", "1")
+    idle = store.create_job("alice", "d2", "1")
+    other = store.create_job("bob", "d3", "1")
+    token = store.begin_run(running, "alice")
+    leftover = store.run_work_dir(running, "alice", token)
+    (leftover / "extracted.c").write_bytes(b"source")
+    store.write_result(running, "alice", "result.json", b"{}", run_token=token)
+    store.update_overlay(idle, "alice", lambda raw: b'{"v":1}')
+    other_token = store.begin_run(other, "bob")
+    assert store.release_orphaned_runs() == 2
+    assert _running_flags(store, running) == (0, None, None) and _running_flags(store, other) == (0, None, None)
+    assert store.run_status(running, "alice") == "idle"
+    assert not leftover.exists() and list(store.work_dir(running, "alice").iterdir()) == []
+    assert store.read_result(running, "alice", "result.json") == b"{}"  # results untouched
+    assert store.read_overlay(idle, "alice") == b'{"v":1}'
+    assert store.release_orphaned_runs() == 0  # idempotent
+    assert other_token and store.begin_run(running, "alice")  # runnable again
+
+
+def test_release_orphaned_runs_leaves_finalized_jobs_alone(store):
+    import sqlite3
+    from contextlib import closing
+    job = store.create_job("alice", "d", "1")
+    with closing(sqlite3.connect(store._db)) as conn:
+        conn.execute("UPDATE jobs SET status = 'finalized', running = 1, run_started = ?, run_token = ? "
+                     "WHERE id = ?", ("2026-01-01T00:00:00+00:00", "a" * 32, job))
+        conn.commit()
+    assert store.release_orphaned_runs() == 0
+    assert _running_flags(store, job)[0] == 1

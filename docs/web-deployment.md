@@ -18,6 +18,7 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 | `FDA_SBOM_INSECURE_COOKIES` | `1`: development over plain HTTP only |
 | `FDA_SBOM_MAX_UPLOAD_BYTES` | per-file upload cap in bytes (default 104857600 = 100 MiB) |
 | `FDA_SBOM_CONCURRENT_RUNS` | analyses that may run at once in this process (default 2); see below |
+| `FDA_SBOM_CONCURRENT_RESULT_LOADS` | stored results that may be parsed at once by the job page and downloads (default 2); see below |
 
 ## Things that bite
 
@@ -54,7 +55,17 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
   its job's parsed inputs and result in memory, so size the variable to the host. A run that ends in an
   unexpected error is logged by exception class and job id only; the job page then says the analysis did
   not finish (this note is kept in memory and is lost on restart; the run flag itself is released by the
-  store). On shutdown the pool stops accepting runs; runs already in progress are not interrupted.
+  store). On shutdown (SIGINT) the pool stops
+  accepting runs and the process waits for the analyses in progress. SIGTERM stops the process
+  immediately (uvicorn re-raises it and workers are not joined); the run lock it leaves is released at
+  the next start (`JobStore.release_orphaned_runs`, once in `create_app`, before the pool starts; the
+  count is logged) and the interrupted run's `work/` directory is removed. This assumes ONE process per
+  data directory: a second instance started on the same directory would release the first one's live
+  runs (the in-process rate limiter already requires a single process).
+- **Concurrent result loads.** The job page and every download parse the whole stored result (up to
+  32 MiB, a multiple of that in memory while parsing). At most `FDA_SBOM_CONCURRENT_RESULT_LOADS`
+  (default 2) do so at once; a request beyond that gets `503` with `Retry-After: 30`. Size it to the
+  host's memory. A summary-only page for large results is deferred (known v1 limit).
 - **Result size.** Pages, review and downloads load the stored result (at most 32 MiB). A larger result
   shows its summary and a constant "needs a smaller input" message and downloads answer `413`: a known
   limit of this version.
@@ -64,7 +75,7 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
   `413` for a result over the load limit. Success is an attachment named `fda-sbom-<job id>.<ext>` (never
   the device name) with `Cache-Control: no-store` and `Content-Type` `application/vnd.cyclonedx+json`,
   `application/json` or `text/html; charset=utf-8`. The HTML report carries its own
-  `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox`).
+  `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; frame-ancestors 'none'`).
   Exports reflect the stored analysis; review changes made since the last run are not in them.
 - **State-changing routes** (`/run`, `/questionnaire`, `/gaps/{key}`, `/components/{id}/confirm|edit`,
   `/review/reset`, `/finalize`) all need the CSRF token (`csrf` field or `X-CSRF-Token` header). `{key}` and

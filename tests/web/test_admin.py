@@ -133,7 +133,7 @@ def test_the_env_table_in_the_deployment_doc_matches_the_variables_the_code_read
     documented = set(re.findall(r"^\| `(FDA_[A-Z_]+)`", doc, re.M))
     code = "".join((root / f"src/fda_sbom/web/{n}.py").read_text() for n in ("config", "serve"))
     read = set(re.findall(r'env\.get\("(FDA_[A-Z_]+)"', code))
-    assert documented == read and len(read) == 10
+    assert documented == read and len(read) == 11
 
 
 def test_the_old_registration_variable_is_ignored_with_a_warning(tmp_path, caplog):

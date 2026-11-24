@@ -924,6 +924,14 @@ def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult |
     pinned = store.get_job(job_id, owner_id).finalized_sha256
     if pinned is not None and hashlib.sha256(raw).hexdigest() != pinned:
         raise ResultUnreadable(UNREADABLE_RESULT)
+    return parse_result_bytes(raw)
+
+
+def parse_result_bytes(raw: bytes) -> PipelineResult:
+    """The PipelineResult of result.json bytes the caller already holds (and verified, if it needs to).
+    ResultTooLarge past MAX_LOAD_BYTES, ResultUnreadable (constant) for anything malformed."""
+    if len(raw) > MAX_LOAD_BYTES:
+        raise ResultTooLarge(TOO_LARGE_TO_LOAD)
     try:
         data = json.loads(raw)
         if data["version"] != RESULT_VERSION:

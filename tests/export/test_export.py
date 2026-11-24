@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 import pytest
 from cyclonedx.schema import SchemaVersion
 from cyclonedx.validation.json import JsonStrictValidator
+from fda_sbom.export.spdx_out import DRAFT_NOTICE
 from spdx_tools.spdx.parser.jsonlikedict.json_like_dict_parser import JsonLikeDictParser
 from spdx_tools.spdx.validation.document_validator import validate_full_spdx_document
 
@@ -760,7 +761,7 @@ def test_matrix_document_validates_and_spdx_comment_counts_incomplete_components
     assert validate_cdx(bom) is None
     incomplete = sum(expected_state(*cell) != "covered" for cell in CELLS)
     d = to_spdx(doc)
-    assert d["comment"] == f"Vulnerability assessment is incomplete for {incomplete} component(s)."
+    assert d["comment"] == (f"{DRAFT_NOTICE} Vulnerability assessment is incomplete for {incomplete} component(s).")
     assert spdx_messages(d) == []
 
 
@@ -772,7 +773,14 @@ def test_all_covered_document_has_no_partial_markers_note_or_spdx_comment():
     assert prop(meta, "fda:vuln_assessment.note") == []
     assert [n for n, _ in props(meta) if "partly_covered" in n] == []
     assert all(prop(c, "fda:vuln_assessment.state") == [] for c in bom["components"])
-    assert "comment" not in to_spdx(doc)
+    d = to_spdx(doc)
+    assert d["comment"] == DRAFT_NOTICE and "incomplete" not in d["comment"]
+    assert spdx_messages(d) == []  # the document-level comment is valid SPDX 2.3
+
+
+def test_spdx_document_carries_the_drafting_aid_notice():
+    d = to_spdx(make_doc([comp("a")]))
+    assert d["comment"].startswith("Drafting aid: the manufacturer reviews, owns, and submits this document.")
 
 
 def test_mixed_document_counts_refs_and_two_sentence_note():

@@ -29,6 +29,9 @@ ROOT_ID = "SPDXRef-DeviceRoot"
 _SPDX_ID_BAD = re.compile(r"[^A-Za-z0-9.-]+")
 
 
+DRAFT_NOTICE = "Drafting aid: the manufacturer reviews, owns, and submits this document."
+
+
 def _spdx_slug(text: str) -> str:
     return _SPDX_ID_BAD.sub("-", text).strip("-")[:40].strip("-") or "pkg"
 
@@ -161,6 +164,7 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
     if author:
         creators.append(f"Organization: {author}")
     incomplete = sum(vuln_coverage(c) != "covered" for c in doc.components)
+    comment = DRAFT_NOTICE
     doc_out = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
@@ -172,5 +176,6 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
         "relationships": relationships,
     }
     if incomplete:
-        doc_out["comment"] = f"Vulnerability assessment is incomplete for {incomplete} component(s)."
+        comment += f" Vulnerability assessment is incomplete for {incomplete} component(s)."
+    doc_out["comment"] = comment
     return doc_out

@@ -81,8 +81,8 @@ class RunPool:
     def _work(self, job_id: str, owner_id: str) -> None:
         try:
             run_pipeline(self._store, job_id, owner_id, self._factory())
-        except (JobBusy, JobLocked, JobNotFound) as exc:  # another run holds the job, it was finalized or deleted
-            log.info("run not started job=%s type=%s", job_id, type(exc).__name__)
+        except (JobBusy, JobLocked, JobNotFound) as exc:  # another run holds the job, or it was finalized or deleted
+            log.info("run ended job=%s type=%s", job_id, type(exc).__name__)
         except Exception as exc:  # the store releases the run flag itself (run_pipeline's finally)
             log.error("run failed job=%s type=%s", job_id, type(exc).__name__)
             with self._lock:
