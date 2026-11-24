@@ -1,6 +1,7 @@
 import json
 import re
 import tomllib
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import quote
 
@@ -16,32 +17,52 @@ MALFORMED = "malformed entry in source"
 _Parsed = tuple[Component, list[str]]
 
 
+_PARSERS = {
+    "requirements.txt": lambda: _parse_requirements,
+    "package-lock.json": lambda: _parse_package_lock,
+    "Cargo.lock": lambda: _parse_cargo_lock,
+}
+# makes the placeholder name of a nameless entry unique across uploads (set per parse call)
+_UNIQUE: ContextVar[str] = ContextVar("manifest_unique", default="")
+
+
+def parse_manifest_text(text: str, name: str, *, detail: str | None = None, unique: str = "") -> list[Component]:
+    """Parse already-read manifest text. `name` selects the format (requirements.txt,
+    package-lock.json or Cargo.lock); `detail` is what provenance records as the source
+    (default: name); `unique` is added to placeholder names of nameless entries so two
+    files never produce the same one. UnsupportedFormat for an unknown name or bad content."""
+    factory = _PARSERS.get(name)
+    detail = name if detail is None else detail
+    if factory is None:
+        raise UnsupportedFormat(f"{detail}: not a supported manifest or lockfile name")
+    parser = factory()
+    if not text.strip():
+        return []
+    token = _UNIQUE.set(unique)
+    try:
+        parsed = parser(text, detail)
+    finally:
+        _UNIQUE.reset(token)
+    keys = {identity_key(c.name, None, c.identifiers) for c, _ in parsed}
+    for comp, dep_names in parsed:
+        targets = [k for k in (_dep_key(parser, n) for n in dep_names) if k in keys]
+        comp.depends_on = list(dict.fromkeys(targets))
+    return [c for c, _ in parsed]
+
+
 def parse_manifest(path: Path) -> list[Component]:
     """Parse a dependency manifest or lockfile, dispatching on the file name.
     The file is untrusted: it is only read as data. Only an unrecognized name or
     a file that is not that manifest type raises UnsupportedFormat; a malformed
     entry inside one becomes a flagged placeholder, never a whole-file rejection."""
     path = Path(path)
-    parsers = {
-        "requirements.txt": _parse_requirements,
-        "package-lock.json": _parse_package_lock,
-        "Cargo.lock": _parse_cargo_lock,
-    }
-    parser = parsers.get(path.name)
-    if parser is None:
+    if path.name not in _PARSERS:
         raise UnsupportedFormat(f"{path.name}: not a supported manifest or lockfile name")
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
         raise UnsupportedFormat(f"{path.name}: not readable text ({type(e).__name__})") from e
-    if not text.strip():
-        return []
-    parsed = parser(text, path.name)
-    keys = {identity_key(c.name, None, c.identifiers) for c, _ in parsed}
-    for comp, dep_names in parsed:
-        targets = [k for k in (_dep_key(parser, n) for n in dep_names) if k in keys]
-        comp.depends_on = list(dict.fromkeys(targets))
-    return [c for c, _ in parsed]
+    return parse_manifest_text(text, path.name)
 
 
 def _purl(ecosystem: str, name: str, version: str | None) -> str:
@@ -58,7 +79,8 @@ def _dep_key(parser, name: str) -> str:
 
 def _placeholder(detail: str, index: int) -> str:
     stem = re.sub(r"[^a-z0-9]+", "-", Path(detail).stem.lower()).strip("-")
-    return f"unnamed-{stem}-{index}"
+    unique = _UNIQUE.get()
+    return f"unnamed-{stem}-{unique}-{index}" if unique else f"unnamed-{stem}-{index}"
 
 
 def _str(value: object) -> str | None:

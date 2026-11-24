@@ -47,3 +47,34 @@ def ignore_term_and_sleep():
 
 def child_pid():
     return os.getpid()
+
+
+def read_env():
+    with open("/proc/self/environ", "rb") as f:
+        raw = f.read().decode(errors="replace")
+    return (sorted(os.environ), raw)
+
+
+def new_session_info():
+    return (os.getpid() == os.getsid(0), os.getpgrp() != os.getppid())
+
+
+def sleep_with_grandchild(pid_file):
+    """Forks a grandchild that keeps the result pipe (inherited) open, then sleeps."""
+    if os.fork() == 0:
+        with open(pid_file, "w") as f:
+            f.write(str(os.getpid()))
+        time.sleep(600)
+        os._exit(0)
+    time.sleep(600)
+
+
+def return_with_grandchild(pid_file):
+    """Returns at once but leaves a grandchild holding the result pipe open."""
+    if os.fork() == 0:
+        with open(pid_file, "w") as f:
+            f.write(str(os.getpid()))
+        time.sleep(600)
+        os._exit(0)
+    time.sleep(0.5)  # let the grandchild record its pid
+    return "done"

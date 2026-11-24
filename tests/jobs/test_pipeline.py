@@ -14,6 +14,8 @@ from fda_sbom.gaps import summarize
 from fda_sbom.inputs.errors import LlmUnavailable, MissingApiKey
 from fda_sbom.inputs.questionnaire import Answer
 from fda_sbom.jobs import InputKind, JobBusy, JobError, JobLocked, JobNotFound, JobStore, pipeline, review
+from fda_sbom.jobs.errors import JobTooLarge, PipelineFailed, ResultTooLarge
+from fda_sbom.jobs import store as store_module
 from fda_sbom.jobs.isolation import IsolationFailed
 from fda_sbom.jobs.pipeline import (
     Dependencies,
@@ -262,9 +264,9 @@ def test_one_bad_upload_does_not_stop_the_others(store, job, deps):
 
 
 def test_unexpected_parser_error_is_internal_error_and_leaks_no_text(store, job, deps, monkeypatch):
-    def boom(path):
+    def boom(text, name, **kw):
         raise RuntimeError(CANARY)
-    monkeypatch.setattr(pipeline.manifests, "parse_manifest", boom)
+    monkeypatch.setattr(pipeline.manifests, "parse_manifest_text", boom)
     up = add(store, job, "requirements.txt", REQ, InputKind.manifest)
     result = run(store, job, deps)
     assert outcome(result, up).reason == "internal_error"
@@ -378,7 +380,7 @@ def test_extracted_source_is_removed_when_the_run_raises(store, job, deps, monke
         seen["extracted"] = (Path(dest) / "requirements.txt").exists()
         return files
     monkeypatch.setattr(pipeline.archive, "extract_archive", spy)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(PipelineFailed):
         run(store, job, deps)
     assert seen["extracted"] is True
     assert work_entries(store, job) == []
@@ -663,8 +665,10 @@ def test_lock_is_released_and_previous_result_kept_when_a_run_raises(store, job,
     good = run(store, job, deps)
     before = store.read_result(job, "alice", "result.json")
     monkeypatch.setattr(review, "apply_overlay", lambda c, o: (_ for _ in ()).throw(RuntimeError(CANARY)))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(PipelineFailed) as info:
         run(store, job, deps)
+    assert str(info.value) == "pipeline failed" and info.value.stage == "overlay"
+    assert CANARY not in repr(info.value) and info.value.__cause__ is None and info.value.__context__ is None
     assert store.read_result(job, "alice", "result.json") == before
     monkeypatch.undo()
     assert run(store, job, deps).document.components == good.document.components  # lock was released
@@ -741,3 +745,316 @@ def test_syft_runner_protocol_is_used_without_a_real_process(store, job, deps, m
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("real process")))
     add(store, job, "image.tar", b"data", InputKind.container)
     assert names(run(store, job, deps)) == ["busybox"]
+
+
+# ================================================================ fix round 1
+
+def test_provenance_uses_the_display_name_never_the_stored_name(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    add(store, job, "sample.cdx.json", (FIXTURES / "sample.cdx.json").read_bytes(), InputKind.existing_sbom)
+    run(store, job, deps)
+    blob = store.read_result(job, "alice", "result.json").decode()
+    assert '"detail": "requirements.txt"' in blob and '"detail": "sample.cdx.json"' in blob
+    assert "0001-" not in blob and "0002-" not in blob
+
+
+def test_nameless_entries_from_two_uploads_get_distinct_placeholders(store, job, deps):
+    add(store, job, "requirements.txt", b"==1.0\n", InputKind.manifest)
+    other = json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"type": "library"}]})
+    add(store, job, "requirements.txt", b"==1.0\n", InputKind.manifest)
+    add(store, job, "a.json", other.encode(), InputKind.existing_sbom)
+    add(store, job, "a.json", other.encode(), InputKind.existing_sbom)
+    result = run(store, job, deps)
+    placeholders = sorted(c.name for c in result.document.components)
+    assert len(placeholders) == 4 and len(set(placeholders)) == 4
+    assert all(n.startswith("unnamed-") and "-u" in n for n in placeholders)
+
+
+def test_oversize_manifest_upload_fails_too_large_with_a_gap(store, job, deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_PARSE_BYTES", 10)
+    up = add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    sbom = add(store, job, "s.json", b"{" + b" " * 20 + b"}", InputKind.existing_sbom)
+    result = run(store, job, deps)
+    assert outcome(result, up).reason == "too_large" and outcome(result, sbom).reason == "too_large"
+    assert [g.field for g in result.gaps if g.kind == "unsupported_input"] == [f"upload:{up.id}", f"upload:{sbom.id}"]
+
+
+def test_manifest_at_exactly_the_cap_is_read(store, job, deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_PARSE_BYTES", len(REQ))
+    up = add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    assert outcome(run(store, job, deps), up).status == "parsed"
+
+
+def test_oversize_manifest_inside_an_archive_is_a_warning_and_skipped(store, job, make_deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_PARSE_BYTES", 40)
+    add(store, job, "src.zip", zip_bytes({"a/requirements.txt": b"zlib==1.3.1\n",
+                                          "b/requirements.txt": REQ * 5}), InputKind.source_archive)
+    result = run(store, job, make_deps(runner=FakeRunner(error=FileNotFoundError())))
+    assert names(result) == ["zlib"]
+    assert any("1 manifest file(s)" in w and "larger than the 20 MiB limit" in w for w in result.warnings)
+
+
+def test_two_manifests_with_the_same_name_in_one_archive_keep_distinct_placeholders(store, job, make_deps):
+    add(store, job, "src.zip", zip_bytes({"a/requirements.txt": b"==1.0\n", "b/requirements.txt": b"==1.0\n"}),
+        InputKind.source_archive)
+    result = run(store, job, make_deps(runner=FakeRunner(error=FileNotFoundError())))
+    assert len(result.document.components) == 2
+
+
+def test_document_reply_with_wrong_shapes_is_failed_unreadable(store, job, deps, monkeypatch):
+    for bad in (("ok", 5, []), ("ok", "t", [1]), ("ok", "t", "w"), ("ok", "t")):
+        monkeypatch.setattr(pipeline.isolation, "run_isolated", lambda *a, _b=bad, **k: _b)
+        up = add(store, job, "n.txt", DOC.encode(), InputKind.document)
+        assert outcome(run(store, job, deps), up).reason == "unreadable"
+
+
+# ----------------------------------------------------------- caps and sizes
+
+def test_a_job_with_more_components_than_the_cap_fails_and_keeps_everything(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    before = store.read_result(job, "alice", "result.json")
+    arch = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 3)
+    with pytest.raises(JobTooLarge, match="^job too large$"):
+        run(store, job, deps)
+    assert store.read_result(job, "alice", "result.json") == before
+    assert _stored(store, job, arch).is_file() and not store.list_uploads(job, "alice")[1].purged
+    assert work_entries(store, job) == []
+
+
+def test_run_lock_is_released_after_job_too_large(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 1)
+    with pytest.raises(JobTooLarge):
+        run(store, job, deps)
+    monkeypatch.undo()
+    assert names(run(store, job, deps)) == ["flask", "requests"]
+
+
+def test_archive_with_more_manifest_components_than_the_cap_is_job_too_large(store, job, make_deps, monkeypatch):
+    add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 1)
+    with pytest.raises(JobTooLarge):
+        run(store, job, make_deps(runner=FakeRunner(error=FileNotFoundError())))
+    assert work_entries(store, job) == []
+
+
+def test_result_over_the_blob_cap_fails_as_result_too_large_keeping_result_and_archives(
+        store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    before = store.read_result(job, "alice", "result.json")
+    arch = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", len(before) + 10)
+    # the archive's cache blob fits; the whole result no longer does
+    with pytest.raises(ResultTooLarge, match="^result too large$"):
+        run(store, job, deps)
+    assert store.read_result(job, "alice", "result.json") == before
+    assert _stored(store, job, arch).is_file() and not store.list_uploads(job, "alice")[1].purged
+
+
+def test_a_failing_cache_write_fails_only_that_archive_and_keeps_it(store, job, deps, monkeypatch):
+    a1 = add(store, job, "a.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    manifest = add(store, job, "requirements.txt", b"zlib==1.3.1\n", InputKind.manifest)
+    a3 = add(store, job, "c.zip", zip_bytes({"requirements.txt": b"six==1.16.0\n"}), InputKind.source_archive)
+    real = pipeline._cache_archive_result
+
+    def flaky(run_, upload, reason, parsed):
+        if upload.id == a1.id:
+            raise OSError("disk full")
+        return real(run_, upload, reason, parsed)
+    monkeypatch.setattr(pipeline, "_cache_archive_result", flaky)
+    result = run(store, job, deps)
+    assert outcome(result, a1).reason == "internal_error" and outcome(result, a1).status == "failed"
+    assert outcome(result, manifest).status == "parsed" and outcome(result, a3).status == "parsed"
+    assert "six" in names(result) and "zlib" in names(result)
+    purged = {u.id: u.purged for u in store.list_uploads(job, "alice")}
+    assert purged[a1.id] is False and purged[a3.id] is True and _stored(store, job, a1).is_file()
+
+
+def _requirements(n):
+    return "".join(f"package{i}=={i % 50}.{i}.0\n" for i in range(n)).encode()
+
+
+@pytest.mark.slow
+def test_a_thirty_thousand_line_requirements_file_succeeds_with_bounded_time_and_memory(store, job, deps):
+    import resource
+    import time
+    add(store, job, "requirements.txt", _requirements(30_000), InputKind.manifest)
+    start = time.monotonic()
+    result = run(store, job, deps)
+    elapsed = time.monotonic() - start
+    assert len(result.document.components) == 30_000
+    assert len(store.read_result(job, "alice", "result.json")) > 20 * 1024 * 1024  # over the old cap
+    assert elapsed < 120
+    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss < 3_000_000  # KiB
+
+
+# ----------------------------------------- bounded memory (measured in a child)
+
+_MEASURE = r"""
+import json, resource, sys, time, tempfile
+from pathlib import Path
+sys.path[:0] = [sys.argv[1]]
+from fda_sbom.jobs import pipeline
+from fda_sbom.jobs.pipeline import _read_text, _Failed
+from fda_sbom.inputs import manifests
+size_mb, mode = int(sys.argv[2]), sys.argv[3]
+entry = '"node_modules/pkg%d":{"version":"1.%d.0","resolved":"https://registry.example/p/%d.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}'
+parts, total, i = [], 0, 0
+while total < size_mb * 1024 * 1024:
+    e = entry % (i, i % 100, i); parts.append(e); total += len(e) + 1; i += 1
+body = '{"lockfileVersion":3,"packages":{"":{},' + ",".join(parts) + '}}'
+del parts
+path = Path(tempfile.mkdtemp()) / "package-lock.json"
+path.write_text(body)
+del body
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+start = time.monotonic()
+try:
+    text = _read_text(path, path.stat().st_size, "utf-8-sig")
+    n = len(manifests.parse_manifest_text(text, "package-lock.json"))
+    outcome = "parsed:%d" % n
+except _Failed as e:
+    outcome = e.reason
+print(json.dumps({"outcome": outcome, "seconds": time.monotonic() - start,
+                  "delta_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base) / 1024}))
+"""
+
+
+def _measure(size_mb):
+    import subprocess as sp
+    import sys
+    out = sp.run([sys.executable, "-c", _MEASURE, str(Path(__file__).parents[2] / "src"), str(size_mb), "x"],
+                 capture_output=True, text=True, check=True, timeout=300).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+@pytest.mark.slow
+def test_a_15_mib_package_lock_parses_within_bounded_memory():
+    result = _measure(15)
+    assert result["outcome"].startswith("parsed:") and result["delta_mb"] < 400, result
+
+
+def test_a_51_mib_package_lock_is_rejected_quickly_and_cheaply():
+    result = _measure(51)
+    assert result["outcome"] == "too_large", result
+    assert result["seconds"] < 3 and result["delta_mb"] < 120, result
+
+
+# ------------------------------------------- uploads during a run, purge scope
+
+def test_upload_during_a_run_is_busy_and_nothing_is_lost(store, job, make_deps):
+    seen = {}
+
+    class UploadingRunner(FakeRunner):
+        def run(self, args, timeout):
+            try:
+                add(store, job, "late.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+            except JobBusy:
+                seen["busy"] = True
+            return super().run(args, timeout)
+    add(store, job, "image.tar", b"data", InputKind.container)
+    run(store, job, make_deps(runner=UploadingRunner()))
+    assert seen == {"busy": True} and len(store.list_uploads(job, "alice")) == 1
+
+
+def test_an_archive_that_slipped_in_unprocessed_survives_and_is_scanned_next_run(store, job, make_deps, monkeypatch):
+    late = {}
+
+    class SlippingRunner(FakeRunner):
+        def run(self, args, timeout):
+            if not late:  # bypass the busy check: simulates an upload that raced the run
+                with monkeypatch.context() as m:
+                    m.setattr(JobStore, "_active", lambda self, row: False)
+                    late["up"] = add(store, job, "late.zip", zip_bytes({"requirements.txt": REQ}),
+                                     InputKind.source_archive)
+            return super().run(args, timeout)
+    add(store, job, "image.tar", b"data", InputKind.container)
+    first = run(store, job, make_deps(runner=SlippingRunner()))
+    assert [o.upload_id for o in first.outcomes] == [1]
+    assert _stored(store, job, late["up"]).is_file() and not store.list_uploads(job, "alice")[1].purged
+    second = run(store, job, make_deps())
+    assert outcome(second, late["up"]).status == "parsed" and {"flask", "requests"} <= set(names(second))
+    assert store.list_uploads(job, "alice")[1].purged
+
+
+def test_run_purges_only_the_ids_it_processed_and_passes_its_token(store, job, deps, monkeypatch):
+    up = add(store, job, "a.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    calls = []
+    real = JobStore.purge_source_archives
+
+    def spy(self, job_id, owner_id, upload_ids=None, *, run_token=None):
+        calls.append((list(upload_ids), bool(run_token)))
+        return real(self, job_id, owner_id, upload_ids, run_token=run_token)
+    monkeypatch.setattr(JobStore, "purge_source_archives", spy)
+    run(store, job, deps)
+    assert calls == [([up.id], True)]
+
+
+# --------------------------------------------- takeover, heartbeat, supersede
+
+def test_heartbeats_keep_a_long_run_alive_past_the_lock_ttl(store, job, make_deps, clock):
+    seen = []
+
+    class SlowRunner(FakeRunner):
+        def run(self, args, timeout):
+            clock.t += timedelta(seconds=1000)
+            try:
+                store.begin_run(job, "alice")
+                seen.append("taken")
+            except JobBusy:
+                seen.append("busy")
+            return super().run(args, timeout)
+    for i in range(4):
+        add(store, job, f"i{i}.tar", b"data", InputKind.container)
+    result = run(store, job, make_deps(runner=SlowRunner()))
+    assert seen == ["busy"] * 4 and len(result.outcomes) == 4  # 4000 s in all, longer than the ttl
+
+
+def test_a_superseded_run_stops_and_changes_nothing_of_the_new_run(store, job, make_deps, clock):
+    arch = add(store, job, "a.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    add(store, job, "image.tar", b"data", InputKind.container)
+    box = {}
+
+    class TakeoverRunner(FakeRunner):
+        def run(self, args, timeout):
+            if "token" not in box and args[-1].endswith("0001"):
+                clock.t += timedelta(seconds=1800)  # the lock goes stale while this scan runs
+                box["token"] = store.begin_run(job, "alice")
+                box["work"] = store.run_work_dir(job, "alice", box["token"])
+                (box["work"] / "marker").write_text("run B")
+            return super().run(args, timeout)
+    with pytest.raises(JobBusy, match="^run superseded$"):
+        run(store, job, make_deps(runner=TakeoverRunner()))
+    assert store.read_result(job, "alice", "result.json") is None
+    assert (box["work"] / "marker").read_text() == "run B"  # the old run only cleaned its own directory
+    assert not store.list_uploads(job, "alice")[0].purged and _stored(store, job, arch).is_file()
+    with pytest.raises(JobBusy, match="^job is already running$"):  # and did not release run B's lock
+        store.begin_run(job, "alice")
+    store.check_run(job, "alice", box["token"])
+
+
+def test_extracted_trees_never_pile_up_between_archives(store, job, deps, monkeypatch):
+    add(store, job, "a.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    add(store, job, "b.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    real = pipeline.archive.extract_archive
+    leftovers = []
+
+    def spy(src, dest, **kw):
+        leftovers.append(sorted(p.name for p in store.work_dir(job, "alice").rglob("*") if p.name.startswith("000")))
+        return real(src, dest, **kw)
+    monkeypatch.setattr(pipeline.archive, "extract_archive", spy)
+    run(store, job, deps)
+    assert leftovers == [[], []]  # upload 1's tree was gone before upload 2 was extracted
+
+
+def test_unreadable_answers_file_warns_instead_of_looking_unsaved(store, job, deps, tmp_path):
+    save_answers(store, job, "alice", {"rtos": Answer(name="FreeRTOS")})
+    path = store._job_dir(job) / "results" / "answers.json"
+    path.unlink()
+    path.symlink_to(tmp_path / "elsewhere")
+    result = run(store, job, deps)
+    assert any("could not be read" in w for w in result.warnings)
+    assert "questionnaire" not in result.document.generation_context

@@ -21,7 +21,16 @@ from fda_sbom.inputs.llm_clients import LlmClient
 from fda_sbom.inputs.questionnaire import Answer
 from fda_sbom.inputs.sanitize import safe_text
 from fda_sbom.jobs import archive, isolation, review
-from fda_sbom.jobs.errors import JobError, UnsafeArchive
+from fda_sbom.jobs.errors import (
+    JobBusy,
+    JobError,
+    JobLocked,
+    JobNotFound,
+    JobTooLarge,
+    PipelineFailed,
+    ResultUnreadable,
+    UnsafeArchive,
+)
 from fda_sbom.jobs.store import InputKind, JobRecord, JobStore, UploadRecord
 from fda_sbom.model import Component, Reason, SbomDocument
 from fda_sbom.normalize import Conflict
@@ -35,18 +44,22 @@ ANSWERS_BLOB = "answers.json"
 RESULT_VERSION = 1
 MAX_ANSWERS = 100
 MAX_UNKNOWN_ID_WARNINGS = 20
+MAX_COMPONENTS = 100_000  # per job, before merging
+MAX_PARSE_BYTES = 20 * 1024 * 1024  # a manifest or SBOM larger than this is never read
 MAX_WALK_ENTRIES = 100_000
 MAX_WALK_DEPTH = 40
 MANIFEST_NAMES = frozenset({"requirements.txt", "package-lock.json", "Cargo.lock"})
 
 BAD_ANSWERS = "invalid answers"
 UNREADABLE_RESULT = "stored result is unreadable"
+TOO_LARGE = "job too large"
 
 OK = "ok"
 # reason -> the constant gap message for a failed upload
 _FAILURES = {
     "unsafe_archive": "The archive was refused as unsafe and was not scanned.",
     "unsupported_format": "The file is not in a supported format and was not read.",
+    "too_large": "The file is larger than the 20 MiB parse limit and was not read.",
     "timeout": "Reading the document exceeded its time budget and was stopped.",
     "scanner_unavailable": "The scanner could not process this input.",
     "llm_not_configured": "No LLM is configured, so this document was not read.",
@@ -104,6 +117,18 @@ class _Failed(Exception):
 
 
 @dataclass
+class _Run:
+    store: JobStore
+    job: JobRecord
+    deps: Dependencies
+    token: str
+
+    def beat(self) -> None:
+        """Heartbeat; JobBusy if another run has taken the job over (this one must stop)."""
+        self.store.touch_run(self.job.id, self.job.owner_id, self.token)
+
+
+@dataclass
 class _Parsed:
     components: list[Component]
     warnings: list[str]
@@ -122,7 +147,10 @@ def save_answers(store: JobStore, job_id: str, owner_id: str, answers: dict[str,
 def _read_answers(store: JobStore, job_id: str, owner_id: str) -> tuple[dict[str, Answer] | None, bool]:
     """(answers, valid): (None, True) when none were ever saved, (None, False) when the saved
     file is unusable."""
-    raw = store.read_result(job_id, owner_id, ANSWERS_BLOB)
+    try:
+        raw = store.read_result(job_id, owner_id, ANSWERS_BLOB)
+    except ResultUnreadable:
+        return None, False
     if raw is None:
         return None, True
     try:
@@ -148,6 +176,34 @@ def _read_task(path: str) -> tuple:
     except UnsupportedFormat:
         return ("unsupported",)
     return ("ok", text, list(warnings))
+
+
+def _read_text(path: Path, expected_size: int | None, encoding: str) -> str:
+    """The text of a manifest or SBOM through ONE descriptor: regular file only (never a
+    symlink or FIFO), of the recorded size when known, never more than MAX_PARSE_BYTES read,
+    so parsing in this process has a bounded input."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise _Failed("not_a_regular_file") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (expected_size is not None and info.st_size != expected_size):
+            raise _Failed("not_a_regular_file")
+        if info.st_size > MAX_PARSE_BYTES:
+            raise _Failed("too_large")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(MAX_PARSE_BYTES + 1)
+    except OSError:
+        raise _Failed("not_a_regular_file") from None
+    finally:
+        os.close(fd)
+    if len(data) > MAX_PARSE_BYTES:
+        raise _Failed("too_large")
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError:
+        raise _Failed("unsupported_format") from None
 
 
 def _find_manifests(root: Path, limit: int) -> tuple[list[Path], bool]:
@@ -187,62 +243,79 @@ def _find_manifests(root: Path, limit: int) -> tuple[list[Path], bool]:
     return found, truncated
 
 
-def _parse_archive(store: JobStore, job_id: str, owner_id: str, upload: UploadRecord, path: Path,
-                   deps: Dependencies) -> _Parsed:
-    dest = store.work_dir(job_id, owner_id) / f"{upload.id:04d}"
+def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
+    store, deps = run.store, run.deps
+    work = store.run_work_dir(run.job.id, run.job.owner_id, run.token)
+    dest = work / f"{upload.id:04d}"
     try:
         archive.extract_archive(path, dest)
     except UnsafeArchive:
+        store.clear_work(run.job.id, run.job.owner_id, run.token)
         raise _Failed("unsafe_archive") from None
     name = upload.display_name
     try:
         warnings: list[str] = []
         scanned: list[Component] = []
         scanner_ok = True
+        run.beat()
         try:
             scanned = syft_adapter.scan_with_syft(dest, "source", deps.runner, deps.scan_timeout_s)
         except ScannerUnavailable:
             scanner_ok = False
+        run.beat()
         files, truncated = _find_manifests(dest, deps.max_manifests_per_archive)
         from_manifests: list[Component] = []
-        parsed_files = failed_files = 0
-        for file in files:
+        parsed_files = failed_files = too_large = 0
+        for number, file in enumerate(files):
             try:
-                from_manifests += manifests.parse_manifest(file)
+                text = _read_text(file, None, "utf-8-sig")
+                from_manifests += manifests.parse_manifest_text(text, file.name, unique=f"u{upload.id}f{number}")
                 parsed_files += 1
+            except _Failed as e:
+                if e.reason == "too_large":
+                    too_large += 1
+                else:
+                    failed_files += 1
             except Exception:
                 failed_files += 1
+            if len(scanned) + len(from_manifests) > MAX_COMPONENTS:
+                raise JobTooLarge(TOO_LARGE)
         if not scanner_ok:
             if parsed_files == 0:
                 raise _Failed("scanner_unavailable")
             warnings.append(f"{name}: scanner unavailable; only the manifest files in the archive were read")
         if failed_files:
             warnings.append(f"{name}: {failed_files} manifest file(s) in the source archive could not be parsed")
+        if too_large:
+            warnings.append(f"{name}: {too_large} manifest file(s) in the source archive were larger than "
+                            "the 20 MiB limit and were skipped")
         if truncated:
             warnings.append(f"{name}: the manifest search in the source archive was truncated at its safety limits")
         return _Parsed(scanned + from_manifests, warnings)
     finally:
-        store.clear_work(job_id, owner_id)  # extracted customer source never outlives the scan
+        store.clear_work(run.job.id, run.job.owner_id, run.token)  # extracted source never outlives the scan
 
 
-def _parse_manifest(store: JobStore, job: JobRecord, upload: UploadRecord, path: Path) -> _Parsed:
-    """parse_manifest dispatches on the file name, but stored files are named "<id>-<name>":
-    the parser gets a symlink under the manifest's own name inside the work area."""
+def _parse_manifest(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
+    # parse_manifest_text picks the format by name; stored files are "<id>-<name>"
     name = upload.stored_name.partition("-")[2]
     if name not in MANIFEST_NAMES:
         raise _Failed("unsupported_format")
-    link_dir = store.work_dir(job.id, job.owner_id) / f"{upload.id:04d}"
-    try:
-        os.mkdir(link_dir, 0o700)
-        os.symlink(path, link_dir / name)
-        return _Parsed(manifests.parse_manifest(link_dir / name), [])
-    finally:
-        store.clear_work(job.id, job.owner_id)
+    text = _read_text(path, upload.size, "utf-8-sig")
+    return _Parsed(manifests.parse_manifest_text(text, name, detail=upload.display_name,
+                                                 unique=f"u{upload.id}"), [])
 
 
-def _parse_document(upload: UploadRecord, path: Path, deps: Dependencies) -> _Parsed:
+def _parse_sbom(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
+    text = _read_text(path, upload.size, "utf-8")
+    return _Parsed(cyclonedx_in.parse_sbom_text(text, upload.display_name, unique=f"u{upload.id}"), [])
+
+
+def _parse_document(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
+    deps = run.deps
     if deps.llm is None:
         raise _Failed("llm_not_configured")
+    run.beat()
     try:
         reply = isolation.run_isolated(_read_task, (str(path),), timeout_s=deps.read_timeout_s,
                                        memory_mb=deps.read_memory_mb)
@@ -250,10 +323,14 @@ def _parse_document(upload: UploadRecord, path: Path, deps: Dependencies) -> _Pa
         raise _Failed("timeout") from None
     except isolation.IsolationFailed:
         raise _Failed("unreadable") from None
+    run.beat()
     if not isinstance(reply, tuple) or not reply or reply[0] not in ("ok", "unsupported"):
         raise _Failed("unreadable")
     if reply[0] == "unsupported":
         raise _Failed("unsupported_format")
+    if (len(reply) != 3 or not isinstance(reply[1], str) or not isinstance(reply[2], list)
+            or not all(isinstance(w, str) for w in reply[2])):
+        raise _Failed("unreadable")
     _, text, read_warnings = reply
     try:
         components, warnings = ai_extract.extract_components_with_warnings(text, upload.display_name, deps.llm)
@@ -262,7 +339,8 @@ def _parse_document(upload: UploadRecord, path: Path, deps: Dependencies) -> _Pa
     return _Parsed(components, list(read_warnings) + list(warnings))
 
 
-def _parse_upload(store: JobStore, job: JobRecord, upload: UploadRecord, deps: Dependencies) -> _Parsed:
+def _parse_upload(run: _Run, upload: UploadRecord) -> _Parsed:
+    store, job = run.store, run.job
     kind = upload.kind
     if kind == InputKind.questionnaire:
         raise _Failed("unsupported_format")
@@ -275,14 +353,15 @@ def _parse_upload(store: JobStore, job: JobRecord, upload: UploadRecord, deps: D
         raise _Failed("not_a_regular_file")
     try:
         if kind == InputKind.manifest:
-            return _parse_manifest(store, job, upload, path)
+            return _parse_manifest(run, upload, path)
         if kind == InputKind.existing_sbom:
-            return _Parsed(cyclonedx_in.parse_sbom(path), [])
+            return _parse_sbom(run, upload, path)
         if kind in (InputKind.container, InputKind.binary):
-            return _Parsed(syft_adapter.scan_with_syft(path, kind.value, deps.runner, deps.scan_timeout_s), [])
+            return _Parsed(syft_adapter.scan_with_syft(path, kind.value, run.deps.runner,
+                                                       run.deps.scan_timeout_s), [])
         if kind == InputKind.source_archive:
-            return _parse_archive(store, job.id, job.owner_id, upload, path, deps)
-        return _parse_document(upload, path, deps)
+            return _parse_archive(run, upload, path)
+        return _parse_document(run, upload, path)
     except UnsupportedFormat:
         raise _Failed("unsupported_format") from None
     except ScannerUnavailable:
@@ -293,18 +372,21 @@ def _parsed_blob(upload: UploadRecord) -> str:
     return f"parsed-{upload.id:04d}.json"
 
 
-def _cache_archive_result(store: JobStore, job: JobRecord, upload: UploadRecord, reason: str,
-                          parsed: _Parsed | None) -> None:
+def _cache_archive_result(run: _Run, upload: UploadRecord, reason: str, parsed: _Parsed | None) -> None:
     """What an archive produced, kept after the archive itself is purged, so a later run
     reproduces it instead of silently losing it."""
     payload = {"reason": reason,
                "components": [c.model_dump(mode="json") for c in parsed.components] if parsed else [],
                "warnings": parsed.warnings if parsed else []}
-    store.write_result(job.id, job.owner_id, _parsed_blob(upload), json.dumps(payload, sort_keys=True).encode())
+    run.store.write_result(run.job.id, run.job.owner_id, _parsed_blob(upload),
+                           json.dumps(payload, sort_keys=True).encode(), run_token=run.token)
 
 
-def _cached_archive_result(store: JobStore, job: JobRecord, upload: UploadRecord) -> tuple[str, _Parsed]:
-    raw = store.read_result(job.id, job.owner_id, _parsed_blob(upload))
+def _cached_archive_result(run: _Run, upload: UploadRecord) -> tuple[str, _Parsed]:
+    try:
+        raw = run.store.read_result(run.job.id, run.job.owner_id, _parsed_blob(upload))
+    except ResultUnreadable:
+        raise _Failed("source_purged") from None
     if raw is None:
         raise _Failed("source_purged")
     try:
@@ -315,29 +397,43 @@ def _cached_archive_result(store: JobStore, job: JobRecord, upload: UploadRecord
         raise _Failed("source_purged") from None
 
 
-def _process(store: JobStore, job: JobRecord, upload: UploadRecord,
-             deps: Dependencies) -> tuple[UploadOutcome, _Parsed]:
-    def outcome(status, count, reason):
-        return UploadOutcome(upload.id, upload.display_name, upload.kind, status, count, reason)
+# a run that lost its lock, a finalized or vanished job: the whole run stops, never one upload
+_STOP = (JobBusy, JobLocked, JobNotFound, JobTooLarge)
 
+
+def _process(run: _Run, upload: UploadRecord) -> tuple[UploadOutcome, _Parsed, bool]:
+    """(outcome, components and warnings, whether the archive's result is safely cached and
+    the archive may be purged). Everything but a stop condition becomes a failed outcome."""
     parsed: _Parsed | None = None
     reason = OK
+    cached = False
     try:
+        run.beat()
         if upload.purged:
-            reason, parsed = _cached_archive_result(store, job, upload)
+            reason, parsed = _cached_archive_result(run, upload)
             if reason != OK:
                 raise _Failed(reason)
         else:
-            parsed = _parse_upload(store, job, upload, deps)
+            parsed = _parse_upload(run, upload)
+    except _STOP:
+        raise
     except _Failed as e:
         reason, parsed = e.reason, None
     except Exception:  # one bad upload never aborts the job; the exception text is never kept
         reason, parsed = "internal_error", None
     if upload.kind == InputKind.source_archive and not upload.purged and reason != "not_a_regular_file":
-        _cache_archive_result(store, job, upload, reason, parsed)
+        try:
+            _cache_archive_result(run, upload, reason, parsed)
+            cached = True
+        except _STOP:
+            raise
+        except Exception:
+            reason, parsed = "internal_error", None
     if parsed is None:
-        return outcome("failed", 0, reason), _Parsed([], [])
-    return outcome("parsed", len(parsed.components), OK), parsed
+        outcome = UploadOutcome(upload.id, upload.display_name, upload.kind, "failed", 0, reason)
+        return outcome, _Parsed([], []), cached
+    outcome = UploadOutcome(upload.id, upload.display_name, upload.kind, "parsed", len(parsed.components), OK)
+    return outcome, parsed, cached
 
 
 # --------------------------------------------------------------------- run
@@ -356,18 +452,38 @@ def _upload_gap(outcome: UploadOutcome) -> Gap:
                reason=Reason.unknown, message=_FAILURES[outcome.reason])
 
 
-def _run(store: JobStore, job: JobRecord, deps: Dependencies) -> PipelineResult:
+def _stage(name: str, func, *args):
+    """Run one pipeline stage. A failure other than a JobError becomes PipelineFailed with
+    a constant message and the stage name: the original exception (its text may carry
+    customer data) is neither chained nor kept as context."""
+    try:
+        return func(*args)
+    except JobError:
+        raise
+    except Exception:
+        failed = True
+    if failed:
+        raise PipelineFailed(name)
+
+
+def _run(run: _Run) -> tuple[PipelineResult, list[int]]:
+    store, job, deps = run.store, run.job, run.deps
     components: list[Component] = []
     warnings: list[str] = []
     outcomes: list[UploadOutcome] = []
     kinds: set[str] = set()
+    purgeable: list[int] = []
     for upload in store.list_uploads(job.id, job.owner_id):
-        outcome, parsed = _process(store, job, upload, deps)
+        outcome, parsed, cached = _process(run, upload)
         outcomes.append(outcome)
         components += parsed.components
+        if len(components) > MAX_COMPONENTS:
+            raise JobTooLarge(TOO_LARGE)
         warnings += parsed.warnings
         if outcome.status == "parsed":
             kinds.add(upload.kind.value)
+        if cached and not upload.purged:
+            purgeable.append(upload.id)
 
     answers, valid = _read_answers(store, job.id, job.owner_id)
     if not valid:
@@ -376,44 +492,57 @@ def _run(store: JobStore, job: JobRecord, deps: Dependencies) -> PipelineResult:
     patch_notes: list[str] = []
     if answers is not None:
         kinds.add(InputKind.questionnaire.value)
-        components += questionnaire.answers_to_components(answers)
-        unanswered_ids = questionnaire.unanswered(answers)
-        patch_notes = questionnaire.local_patch_notes(answers)
-        warnings += _unknown_id_warnings(questionnaire.unknown_question_ids(answers))
 
-    merged, conflicts = normalize.merge(components)
-    enriched = enrich_module.enrich(merged, deps.vuln, deps.kev, deps.support, deps.today)
-    overlay = review.load_overlay(store, job.id, job.owner_id)
-    final = review.apply_overlay(enriched, overlay)
+        def from_answers():
+            return (questionnaire.answers_to_components(answers), questionnaire.unanswered(answers),
+                    questionnaire.local_patch_notes(answers),
+                    _unknown_id_warnings(questionnaire.unknown_question_ids(answers)))
+        extra, unanswered_ids, patch_notes, unknown_warnings = _stage("questionnaire", from_answers)
+        components += extra
+        warnings += unknown_warnings
 
-    document = SbomDocument(device_name=job.device_name, build_version=job.build_version, components=final,
-                            author=deps.author, generation_context=",".join(sorted(kinds)),
-                            created=deps.now())
-    gaps = gaps_module.analyze(document, conflicts, unanswered_ids, deps.today)
-    gaps += [_upload_gap(o) for o in sorted(outcomes, key=lambda o: o.upload_id) if o.status == "failed"]
-    return PipelineResult(document, tuple(gaps), tuple(conflicts), gaps_module.summarize(document, gaps),
-                          tuple(warnings), tuple(patch_notes), tuple(outcomes))
+    merged, conflicts = _stage("merge", normalize.merge, components)
+    enriched = _stage("enrich", enrich_module.enrich, merged, deps.vuln, deps.kev, deps.support, deps.today)
+
+    def apply_overlay():
+        return review.apply_overlay(enriched, review.load_overlay(store, job.id, job.owner_id))
+    final = _stage("overlay", apply_overlay)
+
+    def assemble():
+        document = SbomDocument(device_name=job.device_name, build_version=job.build_version, components=final,
+                                author=deps.author, generation_context=",".join(sorted(kinds)),
+                                created=deps.now())
+        # Gaps of failed uploads are appended after analyze()'s own (which sort by component,
+        # kind and field), in ascending upload id: a fixed, deterministic order.
+        gaps = gaps_module.analyze(document, conflicts, unanswered_ids, deps.today)
+        gaps += [_upload_gap(o) for o in sorted(outcomes, key=lambda o: o.upload_id) if o.status == "failed"]
+        return PipelineResult(document, tuple(gaps), tuple(conflicts), gaps_module.summarize(document, gaps),
+                              tuple(warnings), tuple(patch_notes), tuple(outcomes))
+    return _stage("analyze", assemble), purgeable
 
 
 def run_pipeline(store: JobStore, job_id: str, owner_id: str, deps: Dependencies) -> PipelineResult:
     """Parse every upload, merge, enrich, analyze gaps and persist result.json. A failed run
-    leaves the previous result.json in place, removes all extracted source and releases the
-    run lock. JobNotFound for an unknown or foreign job, JobLocked once finalized, JobBusy
-    while another run holds the lock."""
+    leaves the previous result.json in place, removes the extracted source it created and
+    releases its own run lock. JobNotFound for an unknown or foreign job, JobLocked once
+    finalized, JobBusy while another run holds the lock (or once this one was superseded),
+    JobTooLarge past MAX_COMPONENTS, PipelineFailed (constant text) for an unexpected stage
+    failure. Archives are purged only after the result is stored, and only those this run
+    processed. Applications need no __main__ guard: document reads use a fresh interpreter."""
     job = store.get_job(job_id, owner_id)
-    store.begin_run(job_id, owner_id)
+    token = store.begin_run(job_id, owner_id)
     try:
         store.clear_work(job_id, owner_id)  # leftovers of a crashed run
-        result = _run(store, job, deps)
-        store.write_result(job_id, owner_id, RESULT_BLOB, _dump(result))
+        result, purgeable = _run(_Run(store, job, deps, token))
+        store.write_result(job_id, owner_id, RESULT_BLOB, _dump(result), run_token=token)
         if not job.keep_source:
-            store.purge_source_archives(job_id, owner_id)
+            store.purge_source_archives(job_id, owner_id, purgeable, run_token=token)
         return result
     finally:
         try:
-            store.clear_work(job_id, owner_id)
+            store.clear_work(job_id, owner_id, token)
         finally:
-            store.end_run(job_id, owner_id)
+            store.end_run(job_id, owner_id, token)
 
 
 # ------------------------------------------------------------ persistence
@@ -451,4 +580,4 @@ def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult |
             tuple(UploadOutcome(o["upload_id"], o["display_name"], InputKind(o["kind"]), o["status"],
                                 o["component_count"], o["reason"]) for o in data["outcomes"]))
     except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
-        raise JobError(UNREADABLE_RESULT) from None
+        raise ResultUnreadable(UNREADABLE_RESULT) from None

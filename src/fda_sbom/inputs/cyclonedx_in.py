@@ -1,5 +1,6 @@
 import json
 import re
+from contextvars import ContextVar
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -12,6 +13,32 @@ from fda_sbom.normalize import identity_key
 SOURCE = "existing_sbom"
 
 
+_UNIQUE: ContextVar[str] = ContextVar("sbom_unique", default="")
+
+
+def parse_sbom_text(text: str, name: str, *, unique: str = "") -> list[Component]:
+    """Parse already-read CycloneDX or SPDX JSON text; `name` is what provenance records as
+    the source. `unique` is added to the placeholder names of nameless components so two files
+    never produce the same one. UnsupportedFormat unless it is a recognizable SBOM."""
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        raise UnsupportedFormat(f"{name}: not readable JSON ({type(e).__name__})") from e
+    if not isinstance(doc, dict):
+        raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
+    token = _UNIQUE.set(unique)
+    try:
+        if doc.get("bomFormat") == "CycloneDX":
+            return _parse_cyclonedx(doc, name)
+        if str(doc.get("spdxVersion", "")).startswith("SPDX-"):
+            return _parse_spdx(doc, name)
+    except (ValidationError, TypeError, AttributeError, ValueError) as e:
+        raise UnsupportedFormat(f"{name}: malformed SBOM content ({type(e).__name__})") from e
+    finally:
+        _UNIQUE.reset(token)
+    raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
+
+
 def parse_sbom(path: Path) -> list[Component]:
     """Parse a CycloneDX or SPDX JSON file. The file is untrusted: it is only
     read as data. Only a file that is not a recognizable SBOM raises
@@ -19,19 +46,10 @@ def parse_sbom(path: Path) -> list[Component]:
     placeholder or an absent field, never a whole-file rejection."""
     path = Path(path)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
         raise UnsupportedFormat(f"{path.name}: not readable JSON ({type(e).__name__})") from e
-    if not isinstance(doc, dict):
-        raise UnsupportedFormat(f"{path.name}: not a CycloneDX or SPDX JSON document")
-    try:
-        if doc.get("bomFormat") == "CycloneDX":
-            return _parse_cyclonedx(doc, path.name)
-        if str(doc.get("spdxVersion", "")).startswith("SPDX-"):
-            return _parse_spdx(doc, path.name)
-    except (ValidationError, TypeError, AttributeError, ValueError) as e:
-        raise UnsupportedFormat(f"{path.name}: malformed SBOM content ({type(e).__name__})") from e
-    raise UnsupportedFormat(f"{path.name}: not a CycloneDX or SPDX JSON document")
+    return parse_sbom_text(text, path.name)
 
 
 def _str(value: object) -> str | None:
@@ -145,7 +163,8 @@ def _placeholder(identifiers: list[str], detail: str, index: int) -> str:
     if identifiers:
         return identifiers[0]
     stem = re.sub(r"[^a-z0-9]+", "-", Path(detail).stem.lower()).strip("-")
-    return f"unnamed-{stem}-{index}"
+    unique = _UNIQUE.get()
+    return f"unnamed-{stem}-{unique}-{index}" if unique else f"unnamed-{stem}-{index}"
 
 
 def _dedupe(items: list[str]) -> list[str]:

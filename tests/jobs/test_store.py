@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from fda_sbom.jobs import InputKind, JobError, JobLocked, JobNotFound, JobStore, PurgeResult, UploadRejected
-from fda_sbom.jobs.errors import JobBusy
+from fda_sbom.jobs.errors import JobBusy, ResultTooLarge, ResultUnreadable
 from fda_sbom.jobs import store as store_module
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -64,7 +64,7 @@ def test_create_get_roundtrip(store, clock):
 
 def test_schema_is_versioned_wal_with_foreign_keys(store):
     conn = sqlite3.connect(store._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     conn.close()
 
@@ -775,11 +775,20 @@ def test_result_name_is_validated_before_any_file_access(store, job, name):
     assert list((_job_dir(store, job) / "results").iterdir()) == []
 
 
-def test_result_size_cap_is_20_mib(store, job):
-    store.write_result(job, "alice", "big", b"x" * (20 * 1024 * 1024))
-    with pytest.raises(UploadRejected, match="^upload too large$"):
-        store.write_result(job, "alice", "big2", b"x" * (20 * 1024 * 1024 + 1))
+def test_result_size_cap_is_160_mib_and_oversize_is_result_too_large(store, job, monkeypatch):
+    assert store_module.MAX_RESULT_BYTES == 160 * 1024 * 1024
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 1000)
+    store.write_result(job, "alice", "big", b"x" * 1000)
+    with pytest.raises(ResultTooLarge, match="^result too large$"):
+        store.write_result(job, "alice", "big2", b"x" * 1001)
     assert store.read_result(job, "alice", "big2") is None
+
+
+def test_result_over_the_cap_on_disk_is_refused_on_read(store, job, monkeypatch):
+    store.write_result(job, "alice", "big", b"x" * 1000)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 999)
+    with pytest.raises(ResultUnreadable, match="^stored result is unreadable$"):
+        store.read_result(job, "alice", "big")
 
 
 def test_result_write_to_finalized_job_is_locked(store, job):
@@ -815,7 +824,8 @@ def test_result_symlink_in_results_dir_is_not_followed(store, job, tmp_path):
     secret.write_bytes(b"top secret")
     link = _job_dir(store, job) / "results" / "link"
     link.symlink_to(secret)
-    assert store.read_result(job, "alice", "link") is None
+    with pytest.raises(ResultUnreadable, match="^stored result is unreadable$"):
+        store.read_result(job, "alice", "link")
 
 
 def test_delete_job_removes_results(store, job):
@@ -827,11 +837,12 @@ def test_delete_job_removes_results(store, job):
 # ---------------------------------------------------------------- run lock
 
 def test_begin_run_twice_raises_busy_until_end_run(store, job):
-    store.begin_run(job, "alice")
+    token = store.begin_run(job, "alice")
+    assert re.fullmatch(r"[0-9a-f]{32}", token)
     with pytest.raises(JobBusy, match="^job is already running$"):
         store.begin_run(job, "alice")
-    store.end_run(job, "alice")
-    store.begin_run(job, "alice")
+    store.end_run(job, "alice", token)
+    assert store.begin_run(job, "alice") != token
 
 
 def test_stale_run_lock_is_taken_over_after_the_ttl(store, job, clock):
@@ -849,6 +860,47 @@ def test_run_lock_ttl_is_configurable(tmp_path, clock):
     s.begin_run(j, "alice")
     clock.t += timedelta(seconds=10)
     s.begin_run(j, "alice")
+
+
+def test_superseded_run_cannot_end_touch_check_or_write(store, job, clock):
+    a = store.begin_run(job, "alice")
+    clock.t += timedelta(seconds=1800)
+    b = store.begin_run(job, "alice")
+    assert a != b
+    store.end_run(job, "alice", a)  # a no-op: run B keeps the lock
+    with pytest.raises(JobBusy):
+        store.begin_run(job, "alice")
+    for call in (lambda: store.check_run(job, "alice", a), lambda: store.touch_run(job, "alice", a),
+                 lambda: store.write_result(job, "alice", "result.json", b"x", run_token=a),
+                 lambda: store.purge_source_archives(job, "alice", [], run_token=a)):
+        with pytest.raises(JobBusy, match="^run superseded$"):
+            call()
+    store.check_run(job, "alice", b)
+    store.write_result(job, "alice", "result.json", b"x", run_token=b)
+    assert store.read_result(job, "alice", "result.json") == b"x"
+
+
+def test_heartbeats_keep_a_long_run_alive_past_the_ttl(store, job, clock):
+    token = store.begin_run(job, "alice")
+    for _ in range(5):
+        clock.t += timedelta(seconds=1000)
+        store.touch_run(job, "alice", token)
+    with pytest.raises(JobBusy, match="^job is already running$"):
+        store.begin_run(job, "alice")
+    store.check_run(job, "alice", token)
+
+
+def test_run_without_heartbeat_loses_the_lock(store, job, clock):
+    token = store.begin_run(job, "alice")
+    clock.t += timedelta(seconds=1800)
+    store.begin_run(job, "alice")
+    with pytest.raises(JobBusy, match="^run superseded$"):
+        store.touch_run(job, "alice", token)
+
+
+def test_malformed_run_token_is_rejected(store, job):
+    with pytest.raises(ValueError, match="^invalid run token$"):
+        store.end_run(job, "alice", "../x")
 
 
 def test_two_threads_begin_run_exactly_one_wins(store, job):
@@ -874,10 +926,84 @@ def test_begin_run_on_finalized_job_is_locked_and_foreign_is_not_found(store, jo
     with pytest.raises(JobNotFound):
         store.begin_run(job, "mallory")
     with pytest.raises(JobNotFound):
-        store.end_run(job, "mallory")
+        store.end_run(job, "mallory", "0" * 32)
     _finalize(store, job)
     with pytest.raises(JobLocked):
         store.begin_run(job, "alice")
+
+
+def test_add_upload_during_a_run_is_busy_and_allowed_again_after(store, job, clock):
+    token = store.begin_run(job, "alice")
+    with pytest.raises(JobBusy, match="^job is already running$"):
+        store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+    assert store.list_uploads(job, "alice") == []
+    store.end_run(job, "alice", token)
+    store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+
+
+def test_add_upload_after_a_stale_lock_is_allowed(store, job, clock):
+    store.begin_run(job, "alice")
+    clock.t += timedelta(seconds=1800)
+    store.add_upload(job, "alice", "a.txt", b"x", InputKind.document)
+
+
+def _archive(store, job):
+    return store.add_upload(job, "alice", "s.zip", b"zip", InputKind.source_archive)
+
+
+def test_purge_with_ids_only_purges_those_archives(store, job):
+    a, b = _archive(store, job), _archive(store, job)
+    store.purge_source_archives(job, "alice", [a.id])
+    assert [u.purged for u in store.list_uploads(job, "alice")] == [True, False]
+    assert not (_job_dir(store, job) / "uploads" / a.stored_name).exists()
+    assert (_job_dir(store, job) / "uploads" / b.stored_name).exists()
+
+
+def test_customer_requested_purge_all_still_works(store, job):
+    _archive(store, job)
+    _archive(store, job)
+    store.purge_source_archives(job, "alice")
+    assert [u.purged for u in store.list_uploads(job, "alice")] == [True, True]
+
+
+def test_purge_all_during_a_run_is_busy_and_does_not_touch_its_work_area(store, job):
+    _archive(store, job)
+    token = store.begin_run(job, "alice")
+    work = store.run_work_dir(job, "alice", token)
+    (work / "f").write_text("x")
+    with pytest.raises(JobBusy):
+        store.purge_source_archives(job, "alice")
+    assert (work / "f").exists() and not store.list_uploads(job, "alice")[0].purged
+
+
+def test_run_work_dir_and_clear_work_are_namespaced_by_token(store, job):
+    a = store.begin_run(job, "alice")
+    wa = store.run_work_dir(job, "alice", a)
+    other = store.work_dir(job, "alice") / ("b" * 32)
+    other.mkdir()
+    store.clear_work(job, "alice", a)
+    assert not wa.exists() and other.exists()
+    store.clear_work(job, "alice")
+    assert not other.exists() and store.work_dir(job, "alice").is_dir()
+
+
+def test_purge_expired_skips_jobs_with_a_live_run_and_takes_stale_ones(store, clock):
+    live = store.create_job("alice", "d", "1")
+    store.begin_run(live, "alice")
+    clock.t += timedelta(days=2)
+    store.touch_run(live, "alice", _token_of(store, live))
+    result = store.purge_expired(1)
+    assert result.skipped == (live,) and result.deleted == ()
+    clock.t += timedelta(seconds=1800)
+    assert store.purge_expired(1).deleted == (live,)
+
+
+def _token_of(store, job_id):
+    conn = sqlite3.connect(store._root / "jobs.sqlite3")
+    try:
+        return conn.execute("SELECT run_token FROM jobs WHERE id = ?", (job_id,)).fetchone()[0]
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------- schema upgrade
@@ -909,13 +1035,13 @@ def test_store_upgrades_a_version_1_database_and_keeps_its_jobs(tmp_path, clock)
     (data / job_id / "work").mkdir()
     s = JobStore(data, now=clock)
     assert s.get_job(job_id, "alice").device_name == "Pump"
-    s.begin_run(job_id, "alice")
+    token = s.begin_run(job_id, "alice")
     with pytest.raises(JobBusy):
         s.begin_run(job_id, "alice")
-    s.end_run(job_id, "alice")
+    s.end_run(job_id, "alice", token)
     s.write_result(job_id, "alice", "result.json", b"x")
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 3
     conn.close()
 
 
@@ -923,7 +1049,7 @@ def test_future_schema_version_is_still_refused(tmp_path):
     data = tmp_path / "future"
     data.mkdir(mode=0o700)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    conn.execute("PRAGMA user_version=3")
+    conn.execute("PRAGMA user_version=4")
     conn.close()
     with pytest.raises(JobError, match="^unsupported job store schema version$"):
         JobStore(data)

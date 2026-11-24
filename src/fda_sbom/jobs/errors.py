@@ -22,3 +22,25 @@ class JobLocked(JobError):
 
 class JobBusy(JobError):
     """A pipeline run is already in progress for this job."""
+
+
+class JobTooLarge(JobError):
+    """The run would produce more components than a job may hold."""
+
+
+class ResultTooLarge(JobError):
+    """A stored result blob exceeds the size cap."""
+
+
+class ResultUnreadable(JobError):
+    """A stored result blob is missing its safety properties (symlink, not a regular file,
+    oversize) or its content is corrupt."""
+
+
+class PipelineFailed(JobError):
+    """A pipeline stage failed unexpectedly. The message is constant; `stage` is a constant
+    code. The cause is never chained: it may carry customer text."""
+
+    def __init__(self, stage: str):
+        super().__init__("pipeline failed")
+        self.stage = stage

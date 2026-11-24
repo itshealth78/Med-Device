@@ -2,12 +2,13 @@ import functools
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,15 @@ from enum import Enum
 from pathlib import Path
 
 from fda_sbom.inputs.sanitize import MAX_INPUT, safe_text
-from fda_sbom.jobs.errors import JobBusy, JobError, JobLocked, JobNotFound, UploadRejected
+from fda_sbom.jobs.errors import (
+    JobBusy,
+    JobError,
+    JobLocked,
+    JobNotFound,
+    ResultTooLarge,
+    ResultUnreadable,
+    UploadRejected,
+)
 
 # Everything under the data directory is customer-confidential: ids are unguessable, paths
 # are verified, nothing follows symlinks, and no exception carries a name, owner id or path.
@@ -31,14 +40,18 @@ BAD_KIND = "unknown input kind"
 LOCKED = "job is finalized"
 BUSY = "job is already running"
 BAD_RESULT_NAME = "invalid result name"
+SUPERSEDED = "run superseded"
+RESULT_TOO_LARGE = "result too large"
+RESULT_UNREADABLE = "stored result is unreadable"
 
-SCHEMA_VERSION = 2
-MAX_RESULT_BYTES = 20 * 1024 * 1024
+SCHEMA_VERSION = 3
+MAX_RESULT_BYTES = 160 * 1024 * 1024
 RUN_LOCK_TTL_S = 1800
 MAX_AGE_DAYS = 36_500
 DB_TIMEOUT = 30
 CHECKPOINT_TIMEOUT = 1
 _ID = re.compile(r"[0-9a-f]{32}")
+_TOKEN = re.compile(r"[0-9a-f]{32}")
 _RESULT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # no leading dot: temp files start with one
 _STORED_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 MAX_OWNER = 128
@@ -76,6 +89,7 @@ CREATE TABLE uploads (
 _MIGRATIONS = {
     1: ("ALTER TABLE jobs ADD COLUMN running INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE jobs ADD COLUMN run_started TEXT"),
+    2: ("ALTER TABLE jobs ADD COLUMN run_token TEXT",),
 }
 
 
@@ -123,6 +137,7 @@ class UploadRecord:
 class PurgeResult:
     deleted: tuple[str, ...]
     failed: tuple[str, ...]
+    skipped: tuple[str, ...] = ()  # jobs with a live run: left alone, a later purge retries them
 
 
 def _time(value: str | None) -> datetime | None:
@@ -405,6 +420,8 @@ class JobStore:
                 job = self._owned(conn, job_id, owner_id)
                 if job["status"] != "open":
                     raise JobLocked(LOCKED)
+                if self._active(job):  # a run is reading the upload list: nothing may slip in unscanned
+                    raise JobBusy(BUSY)
                 kind = self._kind(kind)
                 base = self._filename(filename)
                 if not data:
@@ -500,7 +517,7 @@ class JobStore:
 
     @_guarded
     def work_dir(self, job_id: str, owner_id: str) -> Path:
-        """<job>/work, where archives are extracted for one run (never a symlink)."""
+        """<job>/work, the parent of every run's extraction area (never a symlink)."""
         _check_id(job_id)
         with self._conn() as conn:
             self._owned(conn, job_id, owner_id)
@@ -510,39 +527,91 @@ class JobStore:
         return work
 
     @_guarded
-    def clear_work(self, job_id: str, owner_id: str) -> None:
-        """Delete everything extracted under <job>/work (customer source), keep the empty directory."""
+    def run_work_dir(self, job_id: str, owner_id: str, token: str) -> Path:
+        """<job>/work/<token>, created fresh for the run that holds `token`."""
+        self.check_run(job_id, owner_id, token)
+        path = self.work_dir(job_id, owner_id) / token
+        try:
+            _make_private_dir(path)
+        except OSError:
+            raise JobError(STORAGE) from None
+        return path
+
+    @_guarded
+    def clear_work(self, job_id: str, owner_id: str, token: str | None = None) -> None:
+        """Delete extracted customer source: only <job>/work/<token> with a token (a run's
+        cleanup never touches another run's directory), everything without one."""
         work = self.work_dir(job_id, owner_id)
         try:
-            _remove_tree(work)
-            _make_private_dir(work)
+            if token is None:
+                _remove_tree(work)
+                _make_private_dir(work)
+            else:
+                _remove_tree(work / self._token(token))
         except OSError:
             raise JobError(STORAGE) from None
 
     # ------------------------------------------------------------- run lock
 
+    @staticmethod
+    def _token(token: object) -> str:
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            raise ValueError("invalid run token")
+        return token
+
+    def _active(self, job: sqlite3.Row) -> bool:
+        """True while a run holds the lock and has been heard from within the TTL."""
+        started = _time(job["run_started"])
+        return bool(job["running"]) and started is not None and \
+            datetime.fromisoformat(self._stamp()) - started < self._run_ttl
+
     @_guarded
-    def begin_run(self, job_id: str, owner_id: str) -> None:
-        """Compare-and-set under the write lock: JobBusy while another run holds it, unless
-        that run started at least run_lock_ttl_s ago (a crashed run), which is taken over."""
+    def begin_run(self, job_id: str, owner_id: str) -> str:
+        """Compare-and-set under the write lock. Returns the run's opaque token. JobBusy while
+        another run holds the lock, unless it was last heard from at least run_lock_ttl_s ago
+        (crashed): then the lock is taken over and the old token stops matching."""
         _check_id(job_id)
         with self._conn(write=True) as conn:
             job = self._owned(conn, job_id, owner_id)
             if job["status"] != "open":
                 raise JobLocked(LOCKED)
-            started = _time(job["run_started"])
-            if job["running"] and started is not None and \
-                    datetime.fromisoformat(self._stamp()) - started < self._run_ttl:
+            if self._active(job):
                 raise JobBusy(BUSY)
-            conn.execute("UPDATE jobs SET running = 1, run_started = ? WHERE id = ?",
-                         (self._stamp(), job_id))
+            token = secrets.token_hex(16)
+            conn.execute("UPDATE jobs SET running = 1, run_started = ?, run_token = ? WHERE id = ?",
+                         (self._stamp(), token, job_id))
+            return token
+
+    def _held(self, job: sqlite3.Row, token: str) -> bool:
+        return bool(job["running"]) and job["run_token"] == token
 
     @_guarded
-    def end_run(self, job_id: str, owner_id: str) -> None:
+    def end_run(self, job_id: str, owner_id: str, token: str) -> None:
+        """Release the lock if `token` still holds it; a superseded run's end is a no-op."""
         _check_id(job_id)
+        token = self._token(token)
         with self._conn(write=True) as conn:
             self._owned(conn, job_id, owner_id)
-            conn.execute("UPDATE jobs SET running = 0, run_started = NULL WHERE id = ?", (job_id,))
+            conn.execute("UPDATE jobs SET running = 0, run_started = NULL, run_token = NULL"
+                         " WHERE id = ? AND run_token = ?", (job_id, token))
+
+    @_guarded
+    def touch_run(self, job_id: str, owner_id: str, token: str) -> None:
+        """Heartbeat: refresh the lock's timestamp. JobBusy if the run was superseded."""
+        _check_id(job_id)
+        token = self._token(token)
+        with self._conn(write=True) as conn:
+            if not self._held(self._owned(conn, job_id, owner_id), token):
+                raise JobBusy(SUPERSEDED)
+            conn.execute("UPDATE jobs SET run_started = ? WHERE id = ?", (self._stamp(), job_id))
+
+    @_guarded
+    def check_run(self, job_id: str, owner_id: str, token: str) -> None:
+        _check_id(job_id)
+        token = self._token(token)
+        with self._conn() as conn:
+            if not self._held(self._owned(conn, job_id, owner_id), token):
+                raise JobBusy(SUPERSEDED)
 
     # ------------------------------------------------------------- results
 
@@ -553,10 +622,12 @@ class JobStore:
         return name
 
     @_guarded
-    def write_result(self, job_id: str, owner_id: str, name: str, data: bytes) -> None:
+    def write_result(self, job_id: str, owner_id: str, name: str, data: bytes, *,
+                     run_token: str | None = None) -> None:
         """Atomically replace <job>/results/<name>: a temp file in the same directory is
         written, synced and renamed over the target, so a reader or a crash sees the old
-        file or the new one, never a partial one."""
+        file or the new one, never a partial one. With run_token the write is refused (JobBusy)
+        unless that run still holds the job lock."""
         _check_id(job_id)
         name = self._result_name(name)
         temp: Path | None = None
@@ -565,8 +636,12 @@ class JobStore:
                 job = self._owned(conn, job_id, owner_id)
                 if job["status"] != "open":
                     raise JobLocked(LOCKED)
-                if not isinstance(data, bytes) or len(data) > MAX_RESULT_BYTES:
-                    raise UploadRejected(TOO_LARGE)
+                if run_token is not None and not self._held(job, self._token(run_token)):
+                    raise JobBusy(SUPERSEDED)
+                if not isinstance(data, bytes):
+                    raise ValueError("result data must be bytes")
+                if len(data) > MAX_RESULT_BYTES:
+                    raise ResultTooLarge(RESULT_TOO_LARGE)
                 results = self._results_dir(job_id)
                 temp = results / f".tmp-{uuid.uuid4().hex}"
                 fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -607,11 +682,11 @@ class JobStore:
         except FileNotFoundError:
             return None
         except OSError:
-            return None  # a symlink or other refusal: never followed, never served
+            raise ResultUnreadable(RESULT_UNREADABLE) from None  # a symlink or other refusal: never followed
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULT_BYTES:
-                return None
+                raise ResultUnreadable(RESULT_UNREADABLE)
             with os.fdopen(fd, "rb", closefd=False) as f:
                 return f.read(MAX_RESULT_BYTES + 1)
         except OSError:
@@ -622,22 +697,35 @@ class JobStore:
     # ----------------------------------------------------- purge and delete
 
     @_guarded
-    def purge_source_archives(self, job_id: str, owner_id: str) -> None:
+    def purge_source_archives(self, job_id: str, owner_id: str, upload_ids: Iterable[int] | None = None, *,
+                              run_token: str | None = None) -> None:
+        """Delete source archive files and mark their rows purged: only `upload_ids` when given
+        (a run purges what it processed), else every one. While a run is active only that run
+        (run_token) may purge; the shared work area is only cleared when nothing can be running."""
         _check_id(job_id)
+        ids = None if upload_ids is None else {i for i in upload_ids if isinstance(i, int)}
         try:
             with self._conn(write=True) as conn:
-                self._owned(conn, job_id, owner_id)
+                job = self._owned(conn, job_id, owner_id)
+                if run_token is not None:
+                    if not self._held(job, self._token(run_token)):
+                        raise JobBusy(SUPERSEDED)
+                elif self._active(job):
+                    raise JobBusy(BUSY)
                 uploads = self._sub_dir(job_id, "uploads")
                 if uploads is None:  # never mark rows purged while their files may remain
                     raise JobError(STORAGE)
                 rows = conn.execute("SELECT id, stored_name FROM uploads WHERE job_id = ? AND kind = ?"
                                     " AND purged = 0", (job_id, InputKind.source_archive.value)).fetchall()
                 for row in rows:
+                    if ids is not None and row["id"] not in ids:
+                        continue
                     (uploads / row["stored_name"]).unlink(missing_ok=True)
                     conn.execute("UPDATE uploads SET purged = 1 WHERE id = ?", (row["id"],))
-                work = self._job_dir(job_id) / "work"
-                _remove_tree(work)
-                _make_private_dir(work)
+                if run_token is None:
+                    work = self._job_dir(job_id) / "work"
+                    _remove_tree(work)
+                    _make_private_dir(work)
         except OSError:
             raise JobError(STORAGE) from None
 
@@ -684,11 +772,15 @@ class JobStore:
             raise ValueError(f"max_age_days must be an integer from 1 to {MAX_AGE_DAYS}")
         cutoff = datetime.fromisoformat(self._stamp()) - timedelta(days=max_age_days)
         with self._conn() as conn:
-            rows = conn.execute("SELECT id, created FROM jobs ORDER BY created, id").fetchall()
+            rows = conn.execute("SELECT id, created, running, run_started FROM jobs ORDER BY created, id").fetchall()
         deleted: list[str] = []
         failed: list[str] = []
+        skipped: list[str] = []
         for row in rows:
             if _time(row["created"]) > cutoff:
+                continue
+            if self._active(row):
+                skipped.append(row["id"])
                 continue
             try:
                 with self._conn(write=True) as conn:
@@ -697,4 +789,4 @@ class JobStore:
             except (JobError, sqlite3.OperationalError):
                 failed.append(row["id"])
         self._checkpoint()
-        return PurgeResult(tuple(deleted), tuple(failed))
+        return PurgeResult(tuple(deleted), tuple(failed), tuple(skipped))

@@ -575,3 +575,22 @@ def test_cyclonedx_thousands_of_worst_case_components_parse_quickly(tmp_path, wo
     comps = parse_sbom(path)
     assert time.monotonic() - start < 30.0
     assert len(comps) == 5000
+
+
+def test_parse_sbom_text_matches_the_path_parser():
+    from fda_sbom.inputs.cyclonedx_in import parse_sbom_text
+    path = Path(__file__).parents[1] / "fixtures" / "sample.cdx.json"
+    assert parse_sbom_text(path.read_text(), path.name) == parse_sbom(path)
+
+
+def test_parse_sbom_text_uses_the_given_name_and_unique_placeholder():
+    from fda_sbom.inputs.cyclonedx_in import parse_sbom_text
+    text = '{"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"type": "library"}]}'
+    comp = parse_sbom_text(text, "my sbom.json", unique="u7")[0]
+    assert comp.name == "unnamed-my-sbom-u7-0" and comp.provenance[0].detail == "my sbom.json"
+
+
+def test_parse_sbom_text_rejects_non_json():
+    from fda_sbom.inputs.cyclonedx_in import parse_sbom_text
+    with pytest.raises(UnsupportedFormat, match="not readable JSON"):
+        parse_sbom_text("{nope", "x.json")

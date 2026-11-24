@@ -43,7 +43,7 @@ def test_function_runs_in_another_process():
 def test_timeout_raises_and_kills_the_child_without_leftovers(warm):
     start = time.monotonic()
     with pytest.raises(IsolationTimeout, match="^isolated task timed out$"):
-        run_isolated(h.sleep_forever, (), timeout_s=1.5, memory_mb=512)
+        run_isolated(h.sleep_forever, (), timeout_s=1.0, memory_mb=512)
     assert time.monotonic() - start < 15
     assert multiprocessing.active_children() == [] or all(
         p.name == "resource_tracker" for p in multiprocessing.active_children())
@@ -54,14 +54,15 @@ def test_timeout_raises_and_kills_the_child_without_leftovers(warm):
 def test_a_child_that_ignores_sigterm_is_killed_after_the_grace_period(warm):
     start = time.monotonic()
     with pytest.raises(IsolationTimeout):
-        run_isolated(h.ignore_term_and_sleep, (), timeout_s=1.5, memory_mb=512)
+        run_isolated(h.ignore_term_and_sleep, (), timeout_s=1.0, memory_mb=512)
     assert time.monotonic() - start < 20
     assert _children() == warm
 
 
+@pytest.mark.slow
 def test_cpu_bound_child_is_stopped_at_the_deadline(warm):
     with pytest.raises((IsolationTimeout, IsolationFailed)):
-        run_isolated(h.spin, (), timeout_s=1.5, memory_mb=512)
+        run_isolated(h.spin, (), timeout_s=1.0, memory_mb=512)
     assert _children() == warm
 
 
@@ -83,7 +84,7 @@ def test_child_exception_text_is_never_forwarded(capfd):
     with pytest.raises(IsolationFailed) as info:
         run_isolated(h.raise_canary, (), timeout_s=60, memory_mb=512)
     assert h.CANARY not in str(info.value) and h.CANARY not in repr(info.value)
-    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert info.value.__cause__ is None and info.value.__context__ is None
     captured = capfd.readouterr()
     assert h.CANARY not in captured.out + captured.err
 
@@ -107,3 +108,42 @@ def test_result_just_under_the_cap_is_accepted():
 def test_a_result_that_needs_arbitrary_unpickling_is_refused():
     with pytest.raises(IsolationFailed):
         run_isolated(h.return_object, (), timeout_s=60, memory_mb=512)
+
+
+def test_child_environment_is_minimal_and_holds_no_secrets(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-canary-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-canary-two")
+    keys, raw = run_isolated(h.read_env, (), timeout_s=60, memory_mb=512)
+    assert set(keys) <= {"PATH", "LANG", "LC_ALL", "PYTHONHASHSEED"}
+    assert "canary" not in raw and "API_KEY" not in raw  # not even in the initial environment block
+
+
+def _gone(pid: int) -> bool:
+    for _ in range(40):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_grandchild_holding_the_pipe_cannot_extend_the_timeout(tmp_path, warm):
+    pid_file = tmp_path / "pid"
+    start = time.monotonic()
+    with pytest.raises(IsolationTimeout):
+        run_isolated(h.sleep_with_grandchild, (str(pid_file),), timeout_s=1.0, memory_mb=512)
+    assert time.monotonic() - start < 15
+    assert _gone(int(pid_file.read_text()))
+    assert _children() == warm
+
+
+def test_a_finished_child_leaves_no_grandchild_behind(tmp_path, warm):
+    pid_file = tmp_path / "pid"
+    start = time.monotonic()
+    assert run_isolated(h.return_with_grandchild, (str(pid_file),), timeout_s=30, memory_mb=512) == "done"
+    assert time.monotonic() - start < 15  # not held up by the grandchild's copy of the pipe
+    assert _gone(int(pid_file.read_text()))
+    assert _children() == warm

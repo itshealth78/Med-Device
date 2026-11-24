@@ -417,3 +417,24 @@ def test_package_lock_url_name_never_becomes_a_name(tmp_path):
     _assert_no_secrets(comps)
     assert comps[0].name == "unnamed-package-lock-0"
     assert comps[0].identifiers == []
+
+
+def test_parse_manifest_text_matches_the_path_parser(tmp_path):
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    path = tmp_path / "requirements.txt"
+    path.write_text("requests==2.31.0\nflask\n")
+    assert parse_manifest_text(path.read_text(), "requirements.txt") == parse_manifest(path)
+
+
+def test_parse_manifest_text_records_the_given_detail_and_unique_placeholder():
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    a = parse_manifest_text("==1.0\n", "requirements.txt", detail="my reqs.txt", unique="u3")
+    b = parse_manifest_text("==1.0\n", "requirements.txt", detail="my reqs.txt", unique="u4")
+    assert a[0].provenance[0].detail == "my reqs.txt"
+    assert (a[0].name, b[0].name) == ("unnamed-my-reqs-u3-0", "unnamed-my-reqs-u4-0")
+
+
+def test_parse_manifest_text_rejects_an_unknown_name():
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    with pytest.raises(UnsupportedFormat, match="not a supported manifest"):
+        parse_manifest_text("x", "setup.py")
