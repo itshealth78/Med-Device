@@ -1,3 +1,4 @@
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -55,12 +56,15 @@ class WebConfig:
         data_dir = env.get("FDA_SBOM_DATA_DIR")
         if not data_dir:
             raise ConfigError(BAD_CONFIG)
+        if "FDA_ALLOW_REGISTRATION" in env:  # the old name is not an alias: say so rather than ignore silently
+            logging.getLogger("fda_sbom.web").warning(
+                "FDA_ALLOW_REGISTRATION is ignored; use FDA_SBOM_ALLOW_REGISTRATION")
         try:
             hosts = tuple(h.strip() for h in env.get("FDA_SBOM_TRUSTED_HOSTS", "").split(",") if h.strip())
             return cls(
                 data_dir=Path(data_dir),
                 secure_cookies=env.get("FDA_SBOM_INSECURE_COOKIES") != "1",
-                allow_registration=env.get("FDA_ALLOW_REGISTRATION") == "1",
+                allow_registration=env.get("FDA_SBOM_ALLOW_REGISTRATION") == "1",
                 trusted_hosts=hosts,
                 behind_proxy=env.get("FDA_SBOM_BEHIND_PROXY") == "1",
                 trusted_proxy_count=int(env.get("FDA_SBOM_TRUSTED_PROXY_COUNT", "1")),

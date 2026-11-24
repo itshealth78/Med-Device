@@ -152,8 +152,8 @@ def test_from_env_enables_registration_only_when_asked(tmp_path):
     from fda_sbom.web.config import WebConfig
     base = {"FDA_SBOM_DATA_DIR": str(tmp_path), "FDA_SBOM_TRUSTED_HOSTS": "example.org"}
     assert WebConfig.from_env(base).allow_registration is False
-    assert WebConfig.from_env({**base, "FDA_ALLOW_REGISTRATION": "1"}).allow_registration is True
-    assert WebConfig.from_env({**base, "FDA_ALLOW_REGISTRATION": "yes"}).allow_registration is False
+    assert WebConfig.from_env({**base, "FDA_SBOM_ALLOW_REGISTRATION": "1"}).allow_registration is True
+    assert WebConfig.from_env({**base, "FDA_SBOM_ALLOW_REGISTRATION": "yes"}).allow_registration is False
 
 
 def test_enabling_registration_logs_a_startup_warning(tmp_path, clock, caplog):
@@ -185,3 +185,18 @@ def test_job_quota_is_per_user(tmp_path, clock):
     alice, bob = signed_in(app), signed_in(app, "bob@example.com")
     new_job(alice)
     assert new_job(bob)
+
+
+def test_concurrent_job_creation_cannot_exceed_the_quota(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    from web_helpers import more_clients, race
+    app = create_app(WebConfig(data_dir=tmp_path / "d", max_jobs_per_user=3), now=clock)
+    signed_in(app)
+    clients = more_clients(app, "alice@example.com", 9)
+    tokens = [page_csrf(c, "/jobs/new") for c in clients]
+    codes = [r.status_code for r in race(9, lambda i: clients[i].post(
+        "/jobs", data={"csrf": tokens[i], "device_name": "P", "build_version": "1"}))]
+    assert sorted(codes) == [303] * 3 + [409] * 6
+    uid = app.state.deps.users.id_for("alice@example.com")
+    assert app.state.deps.store.owner_usage(uid)[0] == 3

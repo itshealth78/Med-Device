@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from fda_sbom.jobs import InputKind, JobError, JobLocked, JobNotFound, JobStore, PurgeResult, UploadRejected
+from fda_sbom.jobs import (InputKind, JobError, JobLimitReached, JobLocked, JobNotFound, JobStore, PurgeResult,
+                           StorageLimitReached, UploadRejected)
 from fda_sbom.jobs.errors import JobBusy, ResultTooLarge, ResultUnreadable
 from fda_sbom.jobs import store as store_module
 
@@ -1101,3 +1102,60 @@ def test_owner_usage_counts_jobs_and_unpurged_upload_bytes(store):
     assert store.owner_usage("nobody") == (0, 0)
     store.delete_job(a, "alice")
     assert store.owner_usage("alice") == (1, 0)
+
+
+def _race(count, fn):
+    """Run fn(i) on `count` threads released together; returns the results (exceptions included)."""
+    barrier = threading.Barrier(count)
+    results = [None] * count
+
+    def go(i):
+        barrier.wait()
+        try:
+            results[i] = fn(i)
+        except Exception as exc:  # noqa: BLE001 - the outcome is what the test inspects
+            results[i] = exc
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def test_create_job_enforces_max_jobs_atomically(store):
+    results = _race(20, lambda i: store.create_job("alice", f"Pump {i}", "1", max_jobs=3))
+    assert sum(isinstance(r, str) for r in results) == 3
+    assert all(isinstance(r, str) or type(r).__name__ == "JobLimitReached" for r in results)
+    assert store.owner_usage("alice")[0] == 3
+    other = store.create_job("bob", "B", "1", max_jobs=3)  # another owner is unaffected
+    assert other
+
+
+def test_deleting_a_job_frees_job_quota(store):
+    ids = [store.create_job("alice", f"P{i}", "1", max_jobs=2) for i in range(2)]
+    with pytest.raises(JobLimitReached, match="^job limit reached$"):
+        store.create_job("alice", "P3", "1", max_jobs=2)
+    store.delete_job(ids[0], "alice")
+    assert store.create_job("alice", "P3", "1", max_jobs=2)
+
+
+def test_add_upload_enforces_max_owner_bytes_atomically_across_jobs(store):
+    jobs = [store.create_job("alice", f"P{i}", "1") for i in range(4)]
+    results = _race(20, lambda i: store.add_upload(jobs[i % 4], "alice", f"f{i}.txt", b"x" * 30_000,
+                                                   InputKind.manifest, max_owner_bytes=100_000))
+    assert sum(not isinstance(r, Exception) for r in results) == 3
+    assert all(not isinstance(r, Exception) or type(r).__name__ == "StorageLimitReached" for r in results)
+    assert store.owner_usage("alice")[1] == 90_000
+
+
+def test_owner_byte_quota_ignores_other_owners_and_is_freed_by_deletion(store):
+    a, b = store.create_job("alice", "A", "1"), store.create_job("bob", "B", "1")
+    store.add_upload(b, "bob", "b.txt", b"y" * 90, InputKind.manifest, max_owner_bytes=100)
+    store.add_upload(a, "alice", "a.txt", b"x" * 90, InputKind.manifest, max_owner_bytes=100)
+    with pytest.raises(StorageLimitReached, match="^storage limit reached$"):
+        store.add_upload(a, "alice", "a2.txt", b"x" * 20, InputKind.manifest, max_owner_bytes=100)
+    store.delete_job(a, "alice")
+    a2 = store.create_job("alice", "A2", "1")
+    store.add_upload(a2, "alice", "a3.txt", b"x" * 100, InputKind.manifest, max_owner_bytes=100)

@@ -65,7 +65,10 @@ def main(argv: Sequence[str] | None = None, stdin=None, environ=None) -> int:
         print(MESSAGES["config"], file=sys.stderr)
         return 2
     stdin = stdin or sys.stdin
-    code, line = run(users, args[0], args[1], lambda: _password(stdin))
+    try:
+        code, line = run(users, args[0], args[1], lambda: _password(stdin))
+    except (EOFError, KeyboardInterrupt):  # prompt closed or interrupted: no traceback
+        code, line = 2, MESSAGES["password"]
     print(line, file=sys.stdout if code == 0 else sys.stderr)
     return code
 

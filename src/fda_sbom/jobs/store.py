@@ -19,10 +19,12 @@ from fda_sbom.inputs.sanitize import MAX_INPUT, safe_text
 from fda_sbom.jobs.errors import (
     JobBusy,
     JobError,
+    JobLimitReached,
     JobLocked,
     JobNotFound,
     ResultTooLarge,
     ResultUnreadable,
+    StorageLimitReached,
     UploadRejected,
 )
 
@@ -30,6 +32,8 @@ from fda_sbom.jobs.errors import (
 # are verified, nothing follows symlinks, and no exception carries a name, owner id or path.
 
 NOT_FOUND = "job not found"
+JOB_LIMIT = "job limit reached"
+STORAGE_LIMIT = "storage limit reached"
 STORAGE = "job storage error"
 BAD_NAME = "upload file name rejected"
 EMPTY = "upload is empty"
@@ -376,7 +380,10 @@ class JobStore:
     # ---------------------------------------------------------------- jobs
 
     @_guarded
-    def create_job(self, owner_id: str, device_name: str, build_version: str) -> str:
+    def create_job(self, owner_id: str, device_name: str, build_version: str, *,
+                   max_jobs: int | None = None) -> str:
+        """max_jobs: refuse (JobLimitReached) when the owner already has that many, counted in the
+        same write transaction as the insert, so concurrent creates cannot overshoot."""
         if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > MAX_OWNER:
             raise ValueError("invalid owner id")
         # customer text: store only the scrubbed value, never the raw credential-bearing one
@@ -386,6 +393,9 @@ class JobStore:
         job_dir = self._job_dir(job_id)
         try:
             with self._conn(write=True) as conn:
+                if max_jobs is not None and conn.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE owner_id = ?", (owner_id,)).fetchone()[0] >= max_jobs:
+                    raise JobLimitReached(JOB_LIMIT)
                 conn.execute(
                     "INSERT INTO jobs (id, owner_id, device_name, build_version, created, status, keep_source)"
                     " VALUES (?, ?, ?, ?, ?, 'open', 0)",
@@ -466,7 +476,9 @@ class JobStore:
 
     @_guarded
     def add_upload(self, job_id: str, owner_id: str, filename: str, data: bytes,
-                   kind: InputKind) -> UploadRecord:
+                   kind: InputKind, *, max_owner_bytes: int | None = None) -> UploadRecord:
+        """max_owner_bytes: refuse (StorageLimitReached) when the owner's unpurged upload bytes
+        plus this file would exceed it, summed in the same write transaction as the insert."""
         _check_id(job_id)
         created: Path | None = None
         try:
@@ -489,6 +501,11 @@ class JobStore:
                     raise UploadRejected(TOO_MANY)
                 if total + len(data) > self._max_job:
                     raise UploadRejected(JOB_FULL)
+                if max_owner_bytes is not None and conn.execute(
+                        "SELECT COALESCE(SUM(u.size), 0) FROM uploads u JOIN jobs j ON j.id = u.job_id"
+                        " WHERE j.owner_id = ? AND u.purged = 0",
+                        (job["owner_id"],)).fetchone()[0] + len(data) > max_owner_bytes:
+                    raise StorageLimitReached(STORAGE_LIMIT)
                 uploads = self._sub_dir(job_id, "uploads")
                 if uploads is None:
                     raise JobError(STORAGE)

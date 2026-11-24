@@ -44,3 +44,11 @@ class PipelineFailed(JobError):
     def __init__(self, stage: str):
         super().__init__("pipeline failed")
         self.stage = stage
+
+
+class JobLimitReached(JobError):
+    """The owner already has the maximum number of jobs."""
+
+
+class StorageLimitReached(JobError):
+    """The upload would take the owner past their total upload bytes."""

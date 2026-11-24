@@ -3,7 +3,6 @@
 Known v1 limit: state lives in this process. A multi-process or multi-host deployment
 needs a shared limiter (for example at the reverse proxy), or the limits multiply."""
 import ipaddress
-import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -88,32 +87,50 @@ class RateLimiter:
         return None
 
 
-def _entry_ip(entry: str) -> str | None:
-    """One X-Forwarded-For entry as a canonical address: handles brackets, ports and whitespace."""
-    entry = entry.strip()
-    if entry.startswith("["):
-        host, _, _rest = entry[1:].partition("]")
-    elif entry.count(":") == 1:
-        host = entry.partition(":")[0]
-    else:
-        host = entry
+UNKNOWN_IP = "unknown"  # one shared key for requests whose client address cannot be determined
+
+
+def _bucket_key(host: str) -> str | None:
+    """A rate-limit key for an address: IPv4 as is, IPv6 by its /64 (a host controls a whole /64,
+    so per-address buckets would be free to rotate)."""
     try:
-        return str(ipaddress.ip_address(host))
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return None
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+def _entry_ip(entry: str) -> str | None:
+    """One X-Forwarded-For entry as a bucket key: handles brackets (which must close), ports and
+    whitespace; anything malformed is None."""
+    entry = entry.strip()
+    if entry.startswith("["):
+        host, close, rest = entry[1:].partition("]")
+        if not close or (rest and not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit())):
+            return None
+    elif entry.count(":") == 1:
+        host, _, port = entry.partition(":")
+        if not (port.isascii() and port.isdigit()):
+            return None
+    else:
+        host = entry
+    return _bucket_key(host)
 
 
 def client_ip(scope, config: WebConfig) -> str:
-    """The socket peer, unless behind_proxy: then the entry the outermost trusted proxy appended
-    to X-Forwarded-For (trusted_proxy_count from the right; header lines are joined in order,
-    RFC 7230). If that entry is missing or unparseable the request gets a one-off
-    `unknown:<random>` key: it shares no bucket with other users (a deliberate choice over
-    collapsing everyone onto the proxy's address, which would let one client lock out all)."""
+    """The rate-limit key of the client: the socket peer, unless behind_proxy: then the entry the
+    outermost trusted proxy appended to X-Forwarded-For (trusted_proxy_count from the right; header
+    lines are joined in order, RFC 7230). If that entry is missing or malformed the key is the
+    shared UNKNOWN_IP: unknown clients share one limit (the login route also keys the per-account
+    bucket on the email alone), so omitting the header can never switch the limits off. A random
+    per-request key would do exactly that. The app port must be reachable only through the proxy."""
     client = scope.get("client")
-    peer = client[0] if client else "unknown"
+    peer = client[0] if client else UNKNOWN_IP
     if not config.behind_proxy:
-        return peer
+        return _bucket_key(peer) or peer
     joined = ",".join(v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"x-forwarded-for")
     entries = joined.split(",") if joined else []
     ip = _entry_ip(entries[-config.trusted_proxy_count]) if len(entries) >= config.trusted_proxy_count else None
-    return ip or f"unknown:{secrets.token_hex(8)}"
+    return ip or UNKNOWN_IP

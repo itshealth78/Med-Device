@@ -108,3 +108,78 @@ def test_serve_refuses_to_start_without_trusted_hosts(tmp_path, monkeypatch, cap
     monkeypatch.setattr(serve.uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
     assert serve.main({"FDA_SBOM_DATA_DIR": str(tmp_path / "d")}) == 2
     assert capsys.readouterr().err.strip() == "invalid web configuration"
+
+
+@pytest.mark.parametrize("exc", [EOFError, KeyboardInterrupt])
+def test_a_closed_or_interrupted_password_prompt_prints_the_constant_message(tmp_path, monkeypatch, capsys, exc):
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    def prompt(_):
+        raise exc
+
+    monkeypatch.setattr(admin.getpass, "getpass", prompt)
+    code = admin.main(["create-user", EMAIL], stdin=Tty(), environ={"FDA_SBOM_DATA_DIR": str(tmp_path / "d")})
+    assert code == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["password"]
+
+
+def test_the_env_table_in_the_deployment_doc_matches_the_variables_the_code_reads():
+    import re
+    from pathlib import Path
+    root = Path(__file__).parents[2]
+    doc = (root / "docs/web-deployment.md").read_text()
+    documented = set(re.findall(r"^\| `(FDA_[A-Z_]+)`", doc, re.M))
+    code = "".join((root / f"src/fda_sbom/web/{n}.py").read_text() for n in ("config", "serve"))
+    read = set(re.findall(r'env\.get\("(FDA_[A-Z_]+)"', code))
+    assert documented == read and len(read) == 9
+
+
+def test_the_old_registration_variable_is_ignored_with_a_warning(tmp_path, caplog):
+    from fda_sbom.web.config import WebConfig
+    env = {"FDA_SBOM_DATA_DIR": str(tmp_path), "FDA_ALLOW_REGISTRATION": "1"}
+    assert WebConfig.from_env(env).allow_registration is False
+    assert "FDA_ALLOW_REGISTRATION is ignored" in caplog.text
+
+
+@pytest.fixture
+def restore_logging():
+    import logging
+    names = ["", "fda_sbom.web", "uvicorn", "uvicorn.error", "uvicorn.access"]
+    saved = [(n, list(logging.getLogger(n).handlers), logging.getLogger(n).level,
+              logging.getLogger(n).propagate, logging.getLogger(n).disabled) for n in names]
+    yield
+    for n, handlers, level, propagate, disabled in saved:
+        lg = logging.getLogger(n)
+        for h in list(lg.handlers):
+            if h not in handlers:
+                lg.removeHandler(h)
+                h.close()
+        lg.handlers[:] = handlers
+        lg.setLevel(level)
+        lg.propagate = propagate
+        lg.disabled = disabled
+
+
+def test_serve_log_config_emits_the_apps_access_line_and_auth_events(tmp_path, clock, capsys, restore_logging):
+    import logging.config
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    from web_helpers import page_csrf
+    logging.config.dictConfig(serve.log_config())
+    app = create_app(WebConfig(data_dir=tmp_path / "d"), now=clock)
+    client = new_client(app)
+    client.post("/login", data={"csrf": page_csrf(client, "/login"), "email": EMAIL, "password": "wrong password!"})
+    err = capsys.readouterr().err
+    assert "access method=GET path=/login status=200" in err
+    assert "auth event=login_failed email_hash=" in err
+    assert err.count("auth event=login_failed") == 1  # no duplicate propagation to a root handler
+    assert "wrong password" not in err and EMAIL not in err
+
+
+def test_serve_passes_that_log_config_to_uvicorn(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(serve.uvicorn, "run", lambda app, **kw: calls.append(kw))
+    serve.main({"FDA_SBOM_DATA_DIR": str(tmp_path / "d"), "FDA_SBOM_TRUSTED_HOSTS": "example.org"})
+    assert calls[0]["log_config"]["loggers"]["fda_sbom.web"]["level"] == "INFO"

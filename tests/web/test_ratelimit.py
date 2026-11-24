@@ -5,7 +5,7 @@ import pytest
 
 from fda_sbom.web.app import create_app
 from fda_sbom.web.config import WebConfig
-from fda_sbom.web.ratelimit import RateLimiter, TokenBuckets, client_ip
+from fda_sbom.web.ratelimit import UNKNOWN_IP, RateLimiter, TokenBuckets, client_ip
 from web_helpers import add_user, Clock, login, new_client, page_csrf, register
 
 EMAIL = "alice@example.com"
@@ -89,9 +89,11 @@ def test_multiple_forwarded_for_lines_are_joined_in_order():
 @pytest.mark.parametrize("value,expected", [
     ("1.2.3.4:5678", "1.2.3.4"),
     ("  1.2.3.4  ", "1.2.3.4"),
-    ("[2001:db8::1]:443", "2001:db8::1"),
-    ("[2001:DB8::1]", "2001:db8::1"),
-    ("2001:db8::1", "2001:db8::1"),
+    ("[2001:db8::1]:443", "2001:db8::/64"),
+    ("[2001:DB8::1]", "2001:db8::/64"),
+    ("2001:db8::1", "2001:db8::/64"),
+    ("2001:db8:0:0:ffff:ffff:ffff:ffff", "2001:db8::/64"),  # the whole /64 shares one bucket
+    ("2001:db8:0:1::1", "2001:db8:0:1::/64"),
 ])
 def test_forwarded_for_entry_forms_are_normalized(value, expected):
     assert client_ip(_scope("10.0.0.9", f"6.6.6.6, {value}"), PROXIED) == expected
@@ -107,14 +109,57 @@ def test_forwarded_for_with_a_thousand_entries_uses_the_rightmost_trusted_one():
     _scope("10.0.0.9", "not-an-ip"),
     _scope("10.0.0.9", "1.2.3.4,"),  # empty entry where the proxy's must be
     _scope("10.0.0.9", ""),
+    _scope("10.0.0.9", "1.2.3.4, [::1"),  # unclosed bracket
+    _scope("10.0.0.9", "1.2.3.4, [::1]junk"),
+    _scope("10.0.0.9", "1.2.3.4, 1.2.3.4:port"),
 ])
-def test_missing_or_unparseable_forwarded_for_gets_a_private_one_off_key(scope):
-    a, b = client_ip(scope, PROXIED), client_ip(scope, PROXIED)
-    assert a.startswith("unknown:") and b.startswith("unknown:") and a != b != "10.0.0.9"
+def test_missing_or_unparseable_forwarded_for_gets_the_shared_unknown_key(scope):
+    assert client_ip(scope, PROXIED) == UNKNOWN_IP
 
 
-def test_too_few_entries_for_the_proxy_count_is_a_one_off_key():
-    assert client_ip(_scope("10.0.0.9", "1.2.3.4"), PROXIED2).startswith("unknown:")
+def test_too_few_entries_for_the_proxy_count_is_the_unknown_key():
+    assert client_ip(_scope("10.0.0.9", "1.2.3.4"), PROXIED2) == UNKNOWN_IP
+
+
+def test_ipv6_peers_share_a_bucket_per_64():
+    cfg = WebConfig(data_dir="x")
+    assert client_ip(_scope("2001:db8::1"), cfg) == client_ip(_scope("2001:db8::ffff"), cfg) == "2001:db8::/64"
+    assert client_ip(_scope("2001:db8:0:1::1"), cfg) == "2001:db8:0:1::/64"
+
+
+@pytest.mark.parametrize("headers", [
+    {}, {"X-Forwarded-For": "garbage"}, {"X-Forwarded-For": ""}, {"X-Forwarded-For": "1.2.3.4,"},
+    {"X-Forwarded-For": "[::1"}])
+def test_unknown_client_address_behind_a_proxy_still_hits_the_limit(tmp_path, clock, headers):
+    app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True, login_pair_failures=2), now=clock)
+    add_user(app, EMAIL)
+    codes = [_fail(new_client(app), headers=headers).status_code for _ in range(4)]
+    assert codes == [401, 401, 429, 429]
+
+
+@pytest.mark.slow
+def test_unknown_addresses_share_the_ip_limit_across_emails(tmp_path, clock):
+    app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True, login_ip_failures=3), now=clock)
+    codes = [_fail(new_client(app), f"user{n}@example.com").status_code for n in range(5)]
+    assert codes == [401] * 3 + [429] * 2
+
+
+def test_the_missing_forwarded_for_warning_is_logged_at_most_once_a_minute(tmp_path, clock, caplog):
+    import logging
+    app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True), now=clock)
+    client = new_client(app)
+
+    def warnings():
+        return [r for r in caplog.records if "X-Forwarded-For" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger="fda_sbom.web"):
+        for _ in range(3):
+            client.get("/login")
+            client.post("/login", data={"csrf": page_csrf(client, "/login"), "email": EMAIL, "password": "x"})
+        assert len(warnings()) == 1
+        clock.advance(seconds=61)
+        client.post("/login", data={"csrf": page_csrf(client, "/login"), "email": EMAIL, "password": "x"})
+        assert len(warnings()) == 2
 
 
 def test_reserve_takes_every_token_or_none():
@@ -152,6 +197,7 @@ def test_concurrent_wrong_logins_cannot_all_pass_the_check(app, monkeypatch):
     assert all(int(r.headers["retry-after"]) > 0 for r in results if r.status_code == 429)
 
 
+@pytest.mark.slow
 def test_a_successful_login_gives_the_ip_token_back(tmp_path, clock):
     app = create_app(WebConfig(data_dir=tmp_path / "d", login_ip_failures=2), now=clock)
     add_user(app, EMAIL)
@@ -161,6 +207,7 @@ def test_a_successful_login_gives_the_ip_token_back(tmp_path, clock):
     assert _fail(client).status_code == 401
 
 
+@pytest.mark.slow
 def test_five_failed_logins_block_the_sixth_attempt(app, client):
     add_user(app, EMAIL)
     assert [_fail(client).status_code for _ in range(5)] == [401] * 5
@@ -175,6 +222,7 @@ def tight(tmp_path, clock):
     return create_app(WebConfig(data_dir=tmp_path / "d", login_pair_failures=2, login_ip_failures=50), now=clock)
 
 
+@pytest.mark.slow
 def test_unknown_emails_are_limited_exactly_like_known_ones(tight):
     add_user(tight, EMAIL)
     known = [_fail(new_client(tight)).status_code for _ in range(3)]
@@ -182,6 +230,7 @@ def test_unknown_emails_are_limited_exactly_like_known_ones(tight):
     assert known == unknown == [401, 401, 429]
 
 
+@pytest.mark.slow
 def test_success_resets_only_that_pair(tight):
     add_user(tight, EMAIL)
     client = new_client(tight)
@@ -192,6 +241,7 @@ def test_success_resets_only_that_pair(tight):
     assert _fail(client, "bob@example.com").status_code == 429  # bob's pair was not reset
 
 
+@pytest.mark.slow
 def test_per_ip_limit_applies_across_emails(tmp_path, clock):
     app = create_app(WebConfig(data_dir=tmp_path / "d", login_ip_failures=3), now=clock)
     client = new_client(app)
@@ -204,12 +254,14 @@ def test_registration_attempts_are_limited_per_ip(app, client):
     assert codes == [200] * 5 + [429]
 
 
+@pytest.mark.slow
 def test_spoofed_forwarded_for_cannot_bypass_the_limit_by_default(tight):
     client = new_client(tight)
     codes = [_fail(client, headers={"X-Forwarded-For": f"1.1.1.{n}"}).status_code for n in range(3)]
     assert codes == [401, 401, 429]
 
 
+@pytest.mark.slow
 def test_behind_a_proxy_the_proxy_appended_address_keys_the_limit(tmp_path, clock):
     app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True, trusted_proxy_count=1,
                                 login_pair_failures=2),

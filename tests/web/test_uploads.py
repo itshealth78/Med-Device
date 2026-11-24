@@ -411,3 +411,46 @@ def test_storage_quota_is_per_user(tmp_path, clock):
     ja, jb = new_job(alice), new_job(bob)
     assert upload(alice, ja, content=b"a" * 1000).status_code == 303
     assert upload(bob, jb, content=b"b" * 1000).status_code == 303
+
+
+def test_concurrent_uploads_cannot_exceed_the_storage_quota(tmp_path, clock):
+    from web_helpers import more_clients, race
+    app = create_app(WebConfig(data_dir=tmp_path / "d", max_bytes_per_user=100_000, concurrent_uploads=8),
+                     now=clock)
+    first = signed_in(app)
+    jobs = [new_job(first) for _ in range(2)]
+    clients = more_clients(app, "alice@example.com", 8)
+    tokens = [page_csrf(c, "/jobs/new") for c in clients]
+    codes = [r.status_code for r in race(8, lambda i: upload(
+        clients[i], jobs[i % 2], f"f{i}.bin", b"z" * 40_000, token=tokens[i]))]
+    assert sorted(codes) == [303] * 2 + [413] * 6  # 40,000 x 2 fits in 100,000, a third does not
+    uid = app.state.deps.users.id_for("alice@example.com")
+    assert app.state.deps.store.owner_usage(uid)[1] == 80_000
+
+
+def test_a_part_with_too_many_header_bytes_is_refused_though_each_header_is_small(app):
+    client = signed_in(app)
+    job = new_job(client)
+    pad = "".join(f"X-Pad-{n}: {'p' * 3980}\r\n" for n in range(3))  # 3 headers of ~4000 bytes: 12 KB
+    body = (b"--XBOUNDARYX\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nmanifest\r\n"
+            b"--XBOUNDARYX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n"
+            + pad.encode() + b"\r\ndata\r\n--XBOUNDARYX--\r\n")
+    r = _post_raw(client, job, body, **{"x-csrf-token": page_csrf(client, "/jobs/new")})
+    assert r.status_code == 400 and _uploads(app, job) == []
+    small = body.replace(pad.encode(), b"")
+    assert _post_raw(client, job, small, **{"x-csrf-token": page_csrf(client, "/jobs/new")}).status_code == 303
+
+
+@pytest.mark.parametrize("tail", [
+    b"\r\n--XBOUNDARYX\r\n",  # a new part starts: the file part has ended but the body never closed
+    b"\r\n--XBOUNDARYX\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n",
+    b"\r\n--XBOUNDARYX",  # cut inside the closing delimiter
+    b"\r\n--XBOUNDARYX-",
+])
+def test_a_body_that_never_closes_is_not_stored_even_when_the_file_part_ended(app, tail):
+    client = signed_in(app)
+    job = new_job(client)
+    head = _body_parts(page_csrf(client, f"/jobs/{job}"), closing=False)
+    head = head[:head.rindex(b"\r\n")] if head.endswith(b"\r\n") else head  # drop the part's own CRLF
+    r = _post_raw(client, job, head + tail)
+    assert r.status_code == 400 and _uploads(app, job) == []

@@ -16,7 +16,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .config import WebConfig
-from .ratelimit import RateLimiter, client_ip
+from .ratelimit import UNKNOWN_IP, RateLimiter, client_ip
 from .sessions import FormTokens, Session, SessionStore
 from .users import User, UserStore
 
@@ -109,6 +109,7 @@ class WebDeps:
     gate: UploadGate
     now: Any
     deps_factory: Any = None  # 13b: builds pipeline Dependencies
+    xff_warned: float = float("-inf")  # when the last missing-X-Forwarded-For warning was logged
 
     @property
     def session_cookie(self) -> str:
@@ -320,7 +321,14 @@ async def guarded_form(request: Request, *, body: bool = True) -> tuple[Auth, di
 
 
 def peer_ip(request: Request) -> str:
-    return client_ip(request.scope, deps_of(request).config)
+    deps = deps_of(request)
+    ip = client_ip(request.scope, deps.config)
+    if ip == UNKNOWN_IP and deps.config.behind_proxy:
+        now = deps.now().timestamp()
+        if now - deps.xff_warned >= 60:  # at most one warning a minute
+            deps.xff_warned = now
+            log.warning("client address missing or unparseable behind a proxy: X-Forwarded-For")
+    return ip
 
 
 def render(request: Request, template: str, *, status: int = 200, auth: Auth | None = None,

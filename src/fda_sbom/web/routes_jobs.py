@@ -7,7 +7,8 @@ from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import RedirectResponse, Response
 
-from ..jobs import InputKind, JobBusy, JobError, JobLocked, JobNotFound, UploadRejected
+from ..jobs import (InputKind, JobBusy, JobError, JobLimitReached, JobLocked, JobNotFound, StorageLimitReached,
+                    UploadRejected)
 from ..jobs import store as store_module
 from .security import (CSRF_HEADER, WebError, check_origin, csrf_ok, deps_of, guarded_form, render,
                        require_auth)
@@ -28,6 +29,10 @@ def _store_error(exc: JobError) -> WebError:
     """Store failures by class, never by their text."""
     if isinstance(exc, JobNotFound):
         return WebError("not_found")
+    if isinstance(exc, JobLimitReached):
+        return WebError("job_limit")
+    if isinstance(exc, StorageLimitReached):
+        return WebError("storage_limit")
     if isinstance(exc, JobLocked):
         return WebError("job_finalized")
     if isinstance(exc, JobBusy):
@@ -37,9 +42,9 @@ def _store_error(exc: JobError) -> WebError:
     raise exc  # unexpected: the 500 handler logs the class name only
 
 
-async def _call(fn, *args):
+async def _call(fn, *args, **kwargs):
     try:
-        return await run_in_threadpool(fn, *args)
+        return await run_in_threadpool(fn, *args, **kwargs)
     except JobError as exc:
         raise _store_error(exc) from None
 
@@ -65,10 +70,11 @@ async def job_create(request: Request):
         return render(request, "job_new.html.j2", status=400, auth=auth,
                       error="Enter a device name and a build version (200 characters at most each).")
     deps = deps_of(request)
-    jobs, _used = await _call(deps.store.owner_usage, auth.user_id)
+    jobs, _used = await _call(deps.store.owner_usage, auth.user_id)  # cheap early exit; the store enforces
     if jobs >= deps.config.max_jobs_per_user:
         raise WebError("job_limit")
-    job_id = await _call(deps.store.create_job, auth.user_id, name, version)
+    job_id = await _call(deps.store.create_job, auth.user_id, name, version,
+                         max_jobs=deps.config.max_jobs_per_user)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 
@@ -268,10 +274,8 @@ async def upload(request: Request, job_id: str):
                 await form.read()
         except TimeoutError:
             raise WebError("timeout") from None
-        _jobs, used = await _call(deps.store.owner_usage, auth.user_id)
-        if used + len(form.data) > quota:
-            raise WebError("storage_limit")
-        await _call(deps.store.add_upload, job_id, auth.user_id, form.filename, form.data, form.kind)
+        await _call(deps.store.add_upload, job_id, auth.user_id, form.filename, form.data, form.kind,
+                    max_owner_bytes=quota)  # re-checked atomically with the insert
     finally:
         gate.release()
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)

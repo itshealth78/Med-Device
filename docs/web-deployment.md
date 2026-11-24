@@ -10,12 +10,20 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 |---|---|
 | `FDA_SBOM_DATA_DIR` | required: jobs, `users.sqlite3`, `secret.key` (all created 0600/0700) |
 | `FDA_SBOM_TRUSTED_HOSTS` | required, comma separated host names; startup is refused without it |
-| `FDA_SBOM_HOST`, `FDA_SBOM_PORT` | bind address (default `127.0.0.1:8000`) |
-| `FDA_SBOM_BEHIND_PROXY=1`, `FDA_SBOM_TRUSTED_PROXY_COUNT` | trust that many proxies appending to `X-Forwarded-For` |
-| `FDA_ALLOW_REGISTRATION=1` | enable self-registration (off by default, see below) |
-| `FDA_SBOM_INSECURE_COOKIES=1` | development over plain HTTP only |
+| `FDA_SBOM_HOST` | bind address (default `127.0.0.1`) |
+| `FDA_SBOM_PORT` | bind port (default `8000`) |
+| `FDA_SBOM_BEHIND_PROXY` | `1`: trust `X-Forwarded-For` from that many proxies (see below) |
+| `FDA_SBOM_TRUSTED_PROXY_COUNT` | number of proxies appending to `X-Forwarded-For` (default 1) |
+| `FDA_SBOM_ALLOW_REGISTRATION` | `1` enables self-registration (off by default, see below); the old name `FDA_ALLOW_REGISTRATION` is not an alias and only logs a warning |
+| `FDA_SBOM_INSECURE_COOKIES` | `1`: development over plain HTTP only |
+| `FDA_SBOM_MAX_UPLOAD_BYTES` | per-file upload cap in bytes (default 104857600 = 100 MiB) |
 
 ## Things that bite
+
+- **The app port must be reachable only through the proxy.** With `FDA_SBOM_BEHIND_PROXY=1` the client
+  address comes from `X-Forwarded-For`; anyone who can reach the app directly can forge it. Requests whose
+  address is missing or malformed share one `unknown` rate-limit key (and the per-account login bucket is
+  keyed on the email alone), and a warning is logged at most once a minute. IPv6 clients are limited per /64.
 
 - **Single process.** The login and registration rate limiter is in-process; several workers or hosts
   multiply the limits. Run one process (or put a shared limiter in front).

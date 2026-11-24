@@ -101,3 +101,30 @@ def sql(app, statement, *args, write=False):
         if write:
             conn.commit()
         return rows
+
+
+def more_clients(app, email, count) -> list[TestClient]:
+    """`count` independent sessions for an existing account (one TestClient is not shared across threads)."""
+    uid = sql(app, "SELECT id FROM users WHERE email_normalized = ?", email.casefold())[0][0]
+    clients = []
+    for _ in range(count):
+        c = new_client(app)
+        c.cookies.set(app.state.deps.session_cookie, app.state.deps.sessions.create(uid))
+        clients.append(c)
+    return clients
+
+
+def race(count, fn):
+    """Run fn(i) on `count` threads released together; results in order."""
+    import threading
+    barrier = threading.Barrier(count)
+    out = [None] * count
+
+    def go(i):
+        barrier.wait()
+        out[i] = fn(i)
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(count)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    return out

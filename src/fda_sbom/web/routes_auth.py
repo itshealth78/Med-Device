@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import RedirectResponse, Response
 
+from .ratelimit import UNKNOWN_IP
 from .security import (WebError, check_origin, current_auth, deps_of, guarded_form, peer_ip, read_form,
                        render)
 from .users import normalize_email, password_problem
@@ -87,7 +88,8 @@ async def login(request: Request):
     _presession_form(request, fields)
     email, password = fields.get("email", ""), fields.get("password", "")
     ip = peer_ip(request)
-    pair = f"{ip}|{_email_hash(email)}"
+    # unknown client address: the per-account bucket must not be fresh for every request
+    pair = _email_hash(email) if ip == UNKNOWN_IP else f"{ip}|{_email_hash(email)}"
     # reserve both tokens atomically BEFORE the slow password check: concurrent attempts cannot all pass
     _blocked(deps.limiter.reserve((deps.limiter.login_pair, pair), (deps.limiter.login_ip, ip)))
     user = await run_in_threadpool(deps.users.authenticate, email, password)
