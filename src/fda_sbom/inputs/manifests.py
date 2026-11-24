@@ -242,6 +242,7 @@ def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
     if "packages" in doc:
         packages = doc["packages"]
         if not isinstance(packages, dict):
+            _require(1)  # the placeholder counts too
             return [(_flagged("npm", detail, 0), [])]
         _require(len(packages) - ("" in packages))
         for key, entry in packages.items():
@@ -253,6 +254,7 @@ def _parse_package_lock(text: str, detail: str) -> list[_Parsed]:
         # lockfile v1: packages nest under "dependencies"; "requires" lists the deps.
         # Iterative walk so nesting depth cannot exhaust the stack.
         if not isinstance(doc["dependencies"], dict):
+            _require(1)  # the placeholder counts too
             return [(_flagged("npm", detail, 0), [])]
         _require(_count_nested(doc["dependencies"]))
         stack = list(reversed(doc["dependencies"].items()))
@@ -278,6 +280,7 @@ def _parse_cargo_lock(text: str, detail: str) -> list[_Parsed]:
         raise UnsupportedFormat(f"{detail}: not a Cargo.lock document")
     packages = doc.get("package", [])
     if not isinstance(packages, list):
+        _require(1)
         return [(_flagged("cargo", detail, 0), [])]
     _require(len(packages))
     out: list[_Parsed] = []

@@ -44,7 +44,7 @@ class SubprocessRunner:
 def scan_with_syft(target: Path, kind: Literal["container", "binary", "source"],
                    runner: CommandRunner | None = None,
                    timeout: int = DEFAULT_TIMEOUT, *, detail: str | None = None,
-                   limit: int | None = None) -> list[Component]:
+                   limit: int | None = None, unique: str = "") -> list[Component]:
     """Scan target with Syft and return its components. The target is never
     executed. Any failure raises ScannerUnavailable, never an empty result. More than `limit` components raise
     ComponentLimitExceeded before they are built."""
@@ -72,7 +72,7 @@ def scan_with_syft(target: Path, kind: Literal["container", "binary", "source"],
         sbom = Path(tmp) / "syft.cdx.json"
         sbom.write_text(output, encoding="utf-8")
         try:
-            components = parse_sbom(sbom, limit=limit)  # ComponentLimitExceeded passes through
+            components = parse_sbom(sbom, limit=limit, unique=unique)  # ComponentLimitExceeded passes through
         except UnsupportedFormat as e:
             raise ScannerUnavailable("syft output was unusable (not CycloneDX JSON)") from e
     for comp in components:

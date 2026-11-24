@@ -696,6 +696,7 @@ def test_database_lock_timeout_becomes_a_constant_job_error(store, job):
     assert str(err.value) == "job storage error"
 
 
+@pytest.mark.slow
 def test_checkpoint_never_stalls_behind_an_open_reader(store, job):
     import time
     reader = sqlite3.connect(store._root / "jobs.sqlite3", isolation_level=None)

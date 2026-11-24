@@ -442,6 +442,7 @@ def _bounded(archive: Path, dest: Path):
     return error, elapsed, peak
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind, mib", [(b"x", 510), (b"L", 400)])
 def test_huge_pax_or_gnu_longname_header_is_rejected_fast_with_flat_memory(tmp_path, area, kind, mib):
     size = mib * 1024 * 1024
@@ -547,6 +548,7 @@ def test_nul_inside_the_size_field_of_a_longname_header_cannot_hide_its_size(tmp
     _assert_limit(archive, area / "dest")
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("garbage", [0, 6 * 1024 * 1024])
 def test_pax_size_record_cannot_hide_a_following_oversized_header(tmp_path, area, garbage):
     size = 510 * 1024 * 1024
@@ -1343,6 +1345,7 @@ def test_zipfile_private_end_record_api_still_has_the_layout_we_rely_on(tmp_path
     assert zipfile.sizeCentralDir == 46
 
 
+@pytest.mark.slow
 def test_central_directory_larger_than_the_cap_is_refused_before_zipfile_runs(tmp_path, area, monkeypatch):
     import time
     import tracemalloc

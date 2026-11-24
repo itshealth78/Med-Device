@@ -24,15 +24,24 @@ def _require(count: int) -> None:
         raise ComponentLimitExceeded
 
 
+def load_sbom_json(text: str, name: str) -> object:
+    """The decoded JSON of an SBOM file. UnsupportedFormat when it is not JSON."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError) as e:
+        raise UnsupportedFormat(f"{name}: not readable JSON ({type(e).__name__})") from e
+
+
 def parse_sbom_text(text: str, name: str, *, unique: str = "", limit: int | None = None) -> list[Component]:
     """Parse already-read CycloneDX or SPDX JSON text; `name` is what provenance records as
     the source. `unique` is added to the placeholder names of nameless components so two files
     never produce the same one. `limit` is the most components the caller can take: more raise
     ComponentLimitExceeded before any is built. UnsupportedFormat unless it is a recognizable SBOM."""
-    try:
-        doc = json.loads(text)
-    except (ValueError, RecursionError) as e:
-        raise UnsupportedFormat(f"{name}: not readable JSON ({type(e).__name__})") from e
+    return parse_sbom_data(load_sbom_json(text, name), name, unique=unique, limit=limit)
+
+
+def parse_sbom_data(doc: object, name: str, *, unique: str = "", limit: int | None = None) -> list[Component]:
+    """parse_sbom_text for already-decoded JSON, so a caller can free the raw text first."""
     if not isinstance(doc, dict):
         raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
     token, limit_token = _UNIQUE.set(unique), _LIMIT.set(limit)
@@ -49,7 +58,7 @@ def parse_sbom_text(text: str, name: str, *, unique: str = "", limit: int | None
     raise UnsupportedFormat(f"{name}: not a CycloneDX or SPDX JSON document")
 
 
-def parse_sbom(path: Path, *, limit: int | None = None) -> list[Component]:
+def parse_sbom(path: Path, *, limit: int | None = None, unique: str = "") -> list[Component]:
     """Parse a CycloneDX or SPDX JSON file. The file is untrusted: it is only
     read as data. Only a file that is not a recognizable SBOM raises
     UnsupportedFormat; a malformed item inside an SBOM becomes a flagged
@@ -59,7 +68,7 @@ def parse_sbom(path: Path, *, limit: int | None = None) -> list[Component]:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise UnsupportedFormat(f"{path.name}: not readable JSON ({type(e).__name__})") from e
-    return parse_sbom_text(text, path.name, limit=limit)
+    return parse_sbom_text(text, path.name, unique=unique, limit=limit)
 
 
 def _str(value: object) -> str | None:
@@ -184,6 +193,28 @@ def _dedupe(items: list[str]) -> list[str]:
 MAX_DEPTH = 20
 
 
+def _count_components(items: object) -> int:
+    """How many entries _flatten would return, counted iteratively and without building any
+    list, stopping as soon as the count passes the caller's budget (the exact count is then
+    unimportant). Same rules as _flatten: a non-object entry counts once, nesting is followed
+    below MAX_DEPTH."""
+    limit = _LIMIT.get()
+    total = 0
+    stack: list[tuple[object, int]] = [(items, 0)]
+    while stack:
+        level, depth = stack.pop()
+        if level is not None and not isinstance(level, list):
+            total += 1
+        else:
+            for raw in _list(level):
+                total += 1
+                if isinstance(raw, dict) and depth < MAX_DEPTH and raw.get("components") is not None:
+                    stack.append((raw["components"], depth + 1))
+        if limit is not None and total > limit:
+            return total
+    return total
+
+
 def _flatten(items: object, depth: int = 0, seen: set[int] | None = None) -> list[dict | None]:
     """Components in document order with nested components following their parent.
     Depth is bounded and each object is visited once, so hostile nesting cannot
@@ -232,8 +263,8 @@ def _parse_cyclonedx(doc: dict, detail: str) -> list[Component]:
     comps: list[Component] = []
     ref_to_id: dict[str, str] = {}
     by_ref: dict[str, Component] = {}
+    _require(_count_components(doc.get("components")))  # before any list of entries is built
     entries = _flatten(doc.get("components"))
-    _require(len(entries))
     for index, entry in enumerate(entries):
         raw = entry or {}
         redacted: set[str] = set()

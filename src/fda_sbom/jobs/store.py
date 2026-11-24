@@ -694,6 +694,26 @@ class JobStore:
         return path
 
     @_guarded
+    def result_size(self, job_id: str, owner_id: str, name: str) -> int | None:
+        """Size in bytes of a stored blob without reading it; None when absent."""
+        _check_id(job_id)
+        name = self._result_name(name)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        path = self._job_dir(job_id) / "results" / name
+        if Path(os.path.realpath(path.parent)) != path.parent:
+            raise JobError(STORAGE)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ResultUnreadable(RESULT_UNREADABLE) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise ResultUnreadable(RESULT_UNREADABLE)
+        return info.st_size
+
+    @_guarded
     def read_result(self, job_id: str, owner_id: str, name: str) -> bytes | None:
         _check_id(job_id)
         name = self._result_name(name)

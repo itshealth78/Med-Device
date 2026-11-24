@@ -202,3 +202,10 @@ def test_child_dies_when_its_parent_is_killed(tmp_path):
     finally:
         harness.kill()
         harness.wait()
+
+
+def test_child_that_finds_its_parent_already_gone_exits_without_running_the_task(monkeypatch):
+    from fda_sbom.jobs import isolation
+    monkeypatch.setattr(isolation.os, "getpid", lambda: 1)  # the ppid the child is told to expect
+    with pytest.raises(IsolationFailed, match="^isolated task failed$"):
+        run_isolated(h.add, (1, 2), timeout_s=60, memory_mb=512)

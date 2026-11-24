@@ -481,3 +481,29 @@ def test_no_limit_means_unlimited_and_limit_is_not_sticky():
     with pytest.raises(ComponentLimitExceeded):
         parse_manifest_text("a==1\nb==1\n", "requirements.txt", limit=1)
     assert len(parse_manifest_text("a==1\nb==1\n", "requirements.txt")) == 2
+
+
+@pytest.mark.parametrize("name,text", [
+    ("package-lock.json", '{"lockfileVersion": 3, "packages": []}'),
+    ("package-lock.json", '{"lockfileVersion": 1, "dependencies": []}'),
+    ("Cargo.lock", "version = 3\npackage = 1\n")])
+def test_wrong_shaped_container_counts_its_placeholder_against_the_limit(name, text):
+    from fda_sbom.inputs.errors import ComponentLimitExceeded
+    from fda_sbom.inputs.manifests import parse_manifest_text
+    assert len(parse_manifest_text(text, name, limit=1)) == 1
+    with pytest.raises(ComponentLimitExceeded):
+        parse_manifest_text(text, name, limit=0)
+
+
+def test_v1_lock_with_wrong_shaped_nested_dependencies_builds_no_more_than_the_limit(monkeypatch):
+    from fda_sbom.inputs import manifests
+    from fda_sbom.inputs.errors import ComponentLimitExceeded
+    text = json.dumps({"lockfileVersion": 1, "dependencies": {"a": {"version": "1", "dependencies": 5},
+                                                              "b": {"version": "1", "dependencies": "x"}}})
+    assert len(manifests.parse_manifest_text(text, "package-lock.json", limit=4)) == 4  # a, b and two placeholders
+    built = []
+    real = manifests._build
+    monkeypatch.setattr(manifests, "_build", lambda *a, **k: (built.append(1), real(*a, **k))[1])
+    with pytest.raises(ComponentLimitExceeded):
+        manifests.parse_manifest_text(text, "package-lock.json", limit=3)
+    assert built == []

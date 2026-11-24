@@ -1,3 +1,5 @@
+import pytest
+
 from fda_sbom.model import Component, Confidence, Provenance
 from fda_sbom.normalize import identity_key, merge
 
@@ -165,8 +167,20 @@ def test_a_name_with_and_without_a_separator_is_distinct():
     assert identity_key("lib-ssl", None, []) != identity_key("libssl", None, [])
 
 
+def _generated_names(half):
+    return [f"pkg-{i // 100}-{i % 100}" for i in range(half)] + [f"lib{i}-{i + 7}" for i in range(half)]
+
+
+def test_five_thousand_generated_names_produce_no_false_merges():
+    names = _generated_names(2_500)
+    assert len(set(names)) == 5_000
+    merged, conflicts = merge([comp(n, "1.0") for n in names])
+    assert len(merged) == 5_000 and conflicts == []
+
+
+@pytest.mark.slow
 def test_twenty_thousand_generated_names_produce_no_false_merges():
-    names = [f"pkg-{i // 100}-{i % 100}" for i in range(10_000)] + [f"lib{i}-{i + 7}" for i in range(10_000)]
+    names = _generated_names(10_000)
     assert len(set(names)) == 20_000
     merged, conflicts = merge([comp(n, "1.0") for n in names])
     assert len(merged) == 20_000 and conflicts == []

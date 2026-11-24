@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from fda_sbom import gaps as gaps_module
 from fda_sbom import normalize
 from fda_sbom.enrich import enrich as enrich_module
-from fda_sbom.enrich.clients import KevClient, SupportClient, VulnClient
+from fda_sbom.enrich.clients import KevClient, LookupFailed, SupportClient, VulnClient
 from fda_sbom.gaps import Completeness, Gap
 from fda_sbom.inputs import ai_extract, cyclonedx_in, manifests, questionnaire, syft_adapter
 from fda_sbom.inputs.errors import ComponentLimitExceeded, LlmUnavailable, MissingApiKey, ScannerUnavailable, UnsupportedFormat
@@ -28,6 +28,7 @@ from fda_sbom.jobs.errors import (
     JobNotFound,
     JobTooLarge,
     PipelineFailed,
+    ResultTooLarge,
     ResultUnreadable,
     UnsafeArchive,
 )
@@ -42,6 +43,8 @@ from fda_sbom.normalize import Conflict
 RESULT_BLOB = "result.json"
 ANSWERS_BLOB = "answers.json"
 RESULT_VERSION = 1
+SUMMARY_BLOB = "summary.json"
+MAX_LOAD_BYTES = 32 * 1024 * 1024  # load_result refuses a stored result larger than this
 MAX_ANSWERS = 100
 MAX_UNKNOWN_ID_WARNINGS = 20
 MAX_COMPONENTS = 100_000  # per job, before merging
@@ -53,13 +56,18 @@ MANIFEST_NAMES = frozenset({"requirements.txt", "package-lock.json", "Cargo.lock
 
 BAD_ANSWERS = "invalid answers"
 UNREADABLE_RESULT = "stored result is unreadable"
+NO_SUMMARY = "stored result summary is unavailable"
+TOO_LARGE_TO_LOAD = "result too large to load"
 TOO_LARGE = "job too large"
+CACHE_VERSION = 1  # layout of parsed-NNNN.json; any other value is treated as absent
+BREAKER_THRESHOLD = 50  # consecutive failures after which a lookup service is skipped for the run
 
 OK = "ok"
 # reason -> the constant gap message for a failed upload
 _FAILURES = {
     "unsafe_archive": "The archive was refused as unsafe and was not scanned.",
     "unsupported_format": "The file is not in a supported format and was not read.",
+    "over_component_limit": "The input holds more components than this job can still take and was not read.",
     "too_large": "The file is larger than the 20 MiB parse limit and was not read.",
     "timeout": "Reading the document exceeded its time budget and was stopped.",
     "scanner_unavailable": "The scanner could not process this input.",
@@ -137,6 +145,7 @@ class _Run:
 class _Parsed:
     components: list[Component]
     warnings: list[str]
+    retry: bool = False  # part of the input was skipped for lack of budget: keep the archive
 
 
 # ---------------------------------------------------------------- answers
@@ -265,9 +274,12 @@ def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
         run.beat()
         try:
             scanned = syft_adapter.scan_with_syft(dest, "source", deps.runner, deps.scan_timeout_s,
-                                                  detail=name, limit=run.remaining())
+                                                  detail=name, limit=run.remaining(),
+                                                  unique=f"u{upload.id}s")
         except ScannerUnavailable:
             scanner_ok = False
+        except ComponentLimitExceeded:
+            raise _Failed("over_component_limit") from None
         run.beat()
         files, truncated = _find_manifests(dest, deps.max_manifests_per_archive)
         from_manifests: list[Component] = []
@@ -302,7 +314,7 @@ def _parse_archive(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
                             "job's component limit and were skipped")
         if truncated:
             warnings.append(f"{name}: the manifest search in the source archive was truncated at its safety limits")
-        return _Parsed(scanned + from_manifests, warnings)
+        return _Parsed(scanned + from_manifests, warnings, retry=over_limit > 0)
     finally:
         store.clear_work(run.job.id, run.job.owner_id, run.token)  # extracted source never outlives the scan
 
@@ -320,8 +332,10 @@ def _parse_manifest(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
 
 def _parse_sbom(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
     text = _read_text(path, upload.size, "utf-8")
-    return _Parsed(cyclonedx_in.parse_sbom_text(text, upload.display_name, unique=f"u{upload.id}",
-                                                       limit=run.remaining()), [])
+    doc = cyclonedx_in.load_sbom_json(text, upload.display_name)
+    del text  # the raw text is not needed once decoded: peak memory is bounded by what is kept
+    return _Parsed(cyclonedx_in.parse_sbom_data(doc, upload.display_name, unique=f"u{upload.id}",
+                                                limit=run.remaining()), [])
 
 
 def _parse_document(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
@@ -372,7 +386,8 @@ def _parse_upload(run: _Run, upload: UploadRecord) -> _Parsed:
             return _parse_sbom(run, upload, path)
         if kind in (InputKind.container, InputKind.binary):
             return _Parsed(syft_adapter.scan_with_syft(path, kind.value, run.deps.runner, run.deps.scan_timeout_s,
-                                                       detail=upload.display_name, limit=run.remaining()), [])
+                                                       detail=upload.display_name, limit=run.remaining(),
+                                                       unique=f"u{upload.id}"), [])
         if kind == InputKind.source_archive:
             return _parse_archive(run, upload, path)
         return _parse_document(run, upload, path)
@@ -380,8 +395,8 @@ def _parse_upload(run: _Run, upload: UploadRecord) -> _Parsed:
         raise _Failed("unsupported_format") from None
     except ScannerUnavailable:
         raise _Failed("scanner_unavailable") from None
-    except ComponentLimitExceeded:  # a direct upload past the job's component budget
-        raise JobTooLarge(TOO_LARGE) from None
+    except ComponentLimitExceeded:  # this upload alone does not fit the job's remaining budget
+        raise _Failed("over_component_limit") from None
 
 
 def _parsed_blob(upload: UploadRecord) -> str:
@@ -391,7 +406,7 @@ def _parsed_blob(upload: UploadRecord) -> str:
 def _cache_archive_result(run: _Run, upload: UploadRecord, reason: str, parsed: _Parsed | None) -> None:
     """What an archive produced, kept after the archive itself is purged, so a later run
     reproduces it instead of silently losing it."""
-    payload = {"reason": reason,
+    payload = {"v": CACHE_VERSION, "reason": reason,
                "components": [c.model_dump(mode="json") for c in parsed.components] if parsed else [],
                "warnings": parsed.warnings if parsed else []}
     run.store.write_result(run.job.id, run.job.owner_id, _parsed_blob(upload),
@@ -407,6 +422,8 @@ def _cached_archive_result(run: _Run, upload: UploadRecord) -> tuple[str, _Parse
         raise _Failed("source_purged")
     try:
         data = json.loads(raw)
+        if data["v"] != CACHE_VERSION:
+            raise ValueError
         return data["reason"], _Parsed([Component.model_validate(c) for c in data["components"]],
                                        [str(w) for w in data["warnings"]])
     except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
@@ -445,6 +462,8 @@ def _process(run: _Run, upload: UploadRecord) -> tuple[UploadOutcome, _Parsed, b
             raise
         except Exception:
             reason, parsed = "internal_error", None
+    if cached and (reason == "over_component_limit" or (parsed is not None and parsed.retry)):
+        cached = False  # kept for a retry once there is budget: not purgeable
     if parsed is None:
         outcome = UploadOutcome(upload.id, upload.display_name, upload.kind, "failed", 0, reason)
         return outcome, _Parsed([], []), cached
@@ -453,6 +472,48 @@ def _process(run: _Run, upload: UploadRecord) -> tuple[UploadOutcome, _Parsed, b
 
 
 # --------------------------------------------------------------------- run
+
+class _Breaker:
+    """Stops hammering a lookup service that keeps failing: after `threshold` consecutive
+    failures every further call raises at once, without calling the client, for the rest of
+    the run (one breaker per service per run, never shared between runs). Failures reach
+    enrich() as a constant LookupFailed, so the components are marked failed, never clean."""
+
+    def __init__(self, threshold: int):
+        self.threshold, self.consecutive, self.tripped = threshold, 0, False
+
+    def call(self, func, *args):
+        if self.tripped:
+            raise LookupFailed("lookup skipped")
+        try:
+            result = func(*args)
+        except Exception:  # never keep the text of a client's exception
+            self.consecutive += 1
+            self.tripped = self.consecutive >= self.threshold
+            raise LookupFailed("lookup failed") from None
+        self.consecutive = 0
+        return result
+
+
+class _GuardedVuln:
+    def __init__(self, client, breaker: _Breaker):
+        self._client, self.breaker = client, breaker
+
+    def lookup(self, identifier: str, version: str):
+        return self.breaker.call(self._client.lookup, identifier, version)
+
+
+class _GuardedSupport(_GuardedVuln):
+    pass
+
+
+class _GuardedKev:
+    def __init__(self, client, breaker: _Breaker):
+        self._client, self.breaker = client, breaker
+
+    def is_known_exploited(self, vuln_id: str) -> bool:
+        return self.breaker.call(self._client.is_known_exploited, vuln_id)
+
 
 def _unknown_id_warnings(unknown: list[str]) -> list[str]:
     out = [f"questionnaire answer for unknown question {safe_text(qid, 40)!r} was ignored"
@@ -523,6 +584,10 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
 
     merged, conflicts = _stage("merge", normalize.merge, components)
     del components  # the parsed copies are not needed again: peak memory is what bounds the job size
+    guards = (_GuardedVuln(deps.vuln, _Breaker(BREAKER_THRESHOLD)),
+              _GuardedKev(deps.kev, _Breaker(1)),  # a down feed is not retried within the run
+              _GuardedSupport(deps.support, _Breaker(BREAKER_THRESHOLD)))
+
     def enrich_in_chunks(pending: list):
         # components are enriched independently: chunks keep the order, share the clients (and so
         # their caches) and let the run heartbeat, and notice being superseded, between chunks.
@@ -531,11 +596,15 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         for start in range(0, len(pending), ENRICH_CHUNK):
             run.beat()
             chunk = pending[start:start + ENRICH_CHUNK]
-            out += enrich_module.enrich(chunk, deps.vuln, deps.kev, deps.support, deps.today)
+            out += enrich_module.enrich(chunk, *guards, deps.today)
             pending[start:start + ENRICH_CHUNK] = [None] * len(chunk)
         return out
     enriched = _stage("enrich", enrich_in_chunks, merged)
     del merged
+    for label, guard in zip(("vulnerability", "known-exploited", "support-status"), guards):
+        if guard.breaker.tripped:
+            warnings.append(f"the {label} lookup service failed repeatedly: its remaining lookups in this run "
+                            "were skipped and those components are marked as failed lookups")
 
     def apply_overlay():
         return review.apply_overlay(enriched, review.load_overlay(store, job.id, job.owner_id))
@@ -568,7 +637,13 @@ def run_pipeline(store: JobStore, job_id: str, owner_id: str, deps: Dependencies
         # leftovers of dead runs (the lock is ours, so nobody owns them); a failure is a warning
         stale_failures = store.clear_stale_work(job_id, owner_id, token)
         result, purgeable = _run(_Run(store, job, deps, token), stale_failures)
-        store.write_result(job_id, owner_id, RESULT_BLOB, _dump(result), run_token=token)
+        # Order: result.json first, then its summary. The summary records the result's size, so a
+        # crash or failure between the two writes leaves a pair load_result_summary refuses
+        # (constant error) instead of a summary that quietly describes another run.
+        blob = _dump(result)
+        store.write_result(job_id, owner_id, RESULT_BLOB, blob, run_token=token)
+        store.write_result(job_id, owner_id, SUMMARY_BLOB, _dump_summary(result, len(blob)), run_token=token)
+        del blob
         if not job.keep_source:
             store.purge_source_archives(job_id, owner_id, purgeable, run_token=token)
         return result
@@ -621,13 +696,82 @@ def _dump(result: PipelineResult) -> bytearray:
         "completeness": result.completeness.model_dump(mode="json"),
         "warnings": list(result.warnings),
         "local_patch_notes": list(result.local_patch_notes),
-        "outcomes": [{**dataclasses.asdict(o), "kind": o.kind.value} for o in result.outcomes],
+        "outcomes": _outcome_dicts(result.outcomes),
     })
     return out
 
 
+@dataclass(frozen=True)
+class ResultSummary:
+    """Everything of a stored result except the component and gap lists."""
+    device_name: str
+    build_version: str
+    created: datetime
+    completeness: Completeness
+    component_count: int
+    gap_count: int
+    conflict_count: int
+    warnings: tuple[str, ...]
+    local_patch_notes: tuple[str, ...]
+    outcomes: tuple[UploadOutcome, ...]
+
+
+def _outcome_dicts(outcomes) -> list[dict]:
+    return [{**dataclasses.asdict(o), "kind": o.kind.value} for o in outcomes]
+
+
+def _dump_summary(result: PipelineResult, result_size: int) -> bytes:
+    return json.dumps({
+        "version": RESULT_VERSION, "result_size": result_size,
+        "device_name": result.document.device_name, "build_version": result.document.build_version,
+        "created": result.document.created.isoformat(),
+        "completeness": result.completeness.model_dump(mode="json"),
+        "component_count": len(result.document.components), "gap_count": len(result.gaps),
+        "conflict_count": len(result.conflicts), "warnings": list(result.warnings),
+        "local_patch_notes": list(result.local_patch_notes), "outcomes": _outcome_dicts(result.outcomes),
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+
+def _outcome(o: dict) -> UploadOutcome:
+    return UploadOutcome(o["upload_id"], o["display_name"], InputKind(o["kind"]), o["status"],
+                         o["component_count"], o["reason"])
+
+
+def read_result_bytes(store: JobStore, job_id: str, owner_id: str) -> bytes | None:
+    """The stored result.json exactly as written, for a download: no parsing, no model objects."""
+    return store.read_result(job_id, owner_id, RESULT_BLOB)
+
+
+def load_result_summary(store: JobStore, job_id: str, owner_id: str) -> ResultSummary | None:
+    """The small part of the last result, without loading its component and gap lists. None if
+    there has been no run. ResultUnreadable (constant) when the summary is missing or does not
+    belong to the stored result.json (checked by size)."""
+    size = store.result_size(job_id, owner_id, RESULT_BLOB)
+    if size is None:
+        return None
+    raw = store.read_result(job_id, owner_id, SUMMARY_BLOB)
+    if raw is None:
+        raise ResultUnreadable(NO_SUMMARY)
+    try:
+        data = json.loads(raw)
+        if data["version"] != RESULT_VERSION or data["result_size"] != size:
+            raise ValueError
+        return ResultSummary(
+            data["device_name"], data["build_version"], datetime.fromisoformat(data["created"]),
+            Completeness.model_validate(data["completeness"]), data["component_count"], data["gap_count"],
+            data["conflict_count"], tuple(str(w) for w in data["warnings"]),
+            tuple(str(n) for n in data["local_patch_notes"]), tuple(_outcome(o) for o in data["outcomes"]))
+    except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
+        raise ResultUnreadable(NO_SUMMARY) from None
+
+
 def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult | None:
-    """The result of the last successful run, or None if there has been none."""
+    """The result of the last successful run, or None if there has been none. Results larger
+    than MAX_LOAD_BYTES are refused (ResultTooLarge): use load_result_summary and
+    read_result_bytes for those."""
+    size = store.result_size(job_id, owner_id, RESULT_BLOB)
+    if size is not None and size > MAX_LOAD_BYTES:
+        raise ResultTooLarge(TOO_LARGE_TO_LOAD)
     raw = store.read_result(job_id, owner_id, RESULT_BLOB)
     if raw is None:
         return None

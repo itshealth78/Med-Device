@@ -811,13 +811,14 @@ def test_document_reply_with_wrong_shapes_is_failed_unreadable(store, job, deps,
 
 # ----------------------------------------------------------- caps and sizes
 
-def test_a_job_with_more_components_than_the_cap_fails_and_keeps_everything(store, job, deps, monkeypatch):
+def test_the_final_safety_net_fails_the_job_and_keeps_everything(store, job, deps, monkeypatch):
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
     run(store, job, deps)
     before = store.read_result(job, "alice", "result.json")
     arch = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
     add(store, job, "requirements.txt", b"zlib==1.3.1\nsix==1.16.0\n", InputKind.manifest)
-    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 3)  # 2 + the scanner's 1 leave no room for 2 more
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 3)
+    ignore_limit(monkeypatch)  # only if a parser let more through than its budget does JobTooLarge apply
     with pytest.raises(JobTooLarge, match="^job too large$"):
         run(store, job, deps)
     assert store.read_result(job, "alice", "result.json") == before
@@ -828,6 +829,7 @@ def test_a_job_with_more_components_than_the_cap_fails_and_keeps_everything(stor
 def test_run_lock_is_released_after_job_too_large(store, job, deps, monkeypatch):
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
     monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 1)
+    ignore_limit(monkeypatch)
     with pytest.raises(JobTooLarge):
         run(store, job, deps)
     monkeypatch.undo()
@@ -874,6 +876,13 @@ def test_a_failing_cache_write_fails_only_that_archive_and_keeps_it(store, job, 
     assert "six" in names(result) and "zlib" in names(result)
     purged = {u.id: u.purged for u in store.list_uploads(job, "alice")}
     assert purged[a1.id] is False and purged[a3.id] is True and _stored(store, job, a1).is_file()
+
+
+def ignore_limit(monkeypatch):
+    """Makes the parsers blind to the job budget, to reach the final JobTooLarge safety net."""
+    real = pipeline.manifests.parse_manifest_text
+    monkeypatch.setattr(pipeline.manifests, "parse_manifest_text",
+                        lambda text, name, **kw: real(text, name, **{**kw, "limit": None}))
 
 
 def _requirements(n):
@@ -1110,16 +1119,49 @@ def test_upload_exactly_at_the_remaining_budget_succeeds_and_one_over_fails(stor
     sbom = lambda n: json.dumps({"bomFormat": "CycloneDX", "components": [{"name": f"s{i}"} for i in range(n)]}).encode()
     add(store, job, "ok.json", sbom(2), InputKind.existing_sbom)
     assert len(run(store, job, deps).document.components) == 5  # 3 + 2 = exactly the budget
-    add(store, job, "over.json", sbom(1), InputKind.existing_sbom)
-    with pytest.raises(JobTooLarge, match="^job too large$"):
-        run(store, job, deps)
+    over = add(store, job, "over.json", sbom(1), InputKind.existing_sbom)
+    result = run(store, job, deps)  # one over fails THAT upload only; the others still count
+    assert outcome(result, over).reason == "over_component_limit" and outcome(result, over).status == "failed"
+    assert len(result.document.components) == 5
+    assert [g.field for g in result.gaps if g.kind == "unsupported_input"] == [f"upload:{over.id}"]
 
 
-def test_syft_output_over_the_budget_is_job_too_large(store, job, deps, monkeypatch):
+def test_syft_output_over_the_budget_fails_only_that_upload(store, job, deps, monkeypatch):
     monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 0)
-    add(store, job, "image.tar", b"data", InputKind.container)
-    with pytest.raises(JobTooLarge):
-        run(store, job, deps)
+    up = add(store, job, "image.tar", b"data", InputKind.container)
+    assert outcome(run(store, job, deps), up).reason == "over_component_limit"
+
+
+def test_syft_output_over_the_budget_inside_an_archive_fails_the_archive_and_keeps_it(store, job, deps, monkeypatch):
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 0)
+    up = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    result = run(store, job, deps)
+    assert outcome(result, up).reason == "over_component_limit"
+    assert _stored(store, job, up).is_file() and not store.list_uploads(job, "alice")[0].purged
+    assert work_entries(store, job) == []
+
+
+def test_an_archive_with_skipped_manifests_is_kept_for_a_retry(store, job, make_deps, monkeypatch):
+    up = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 2)  # the scanner's one component leaves room for one
+    result = run(store, job, make_deps())
+    assert any("component limit" in w for w in result.warnings)
+    assert _stored(store, job, up).is_file() and not store.list_uploads(job, "alice")[0].purged
+    monkeypatch.undo()
+    again = run(store, job, make_deps())  # with budget the retry reads the manifest too
+    assert names(again) == ["busybox", "flask", "requests"] and store.list_uploads(job, "alice")[0].purged
+
+
+def test_two_binaries_with_nameless_syft_components_stay_two_components(store, job, make_deps):
+    class Nameless(FakeRunner):
+        def run(self, args, timeout):
+            version = "1.0" if args[-1].endswith("fw-a.bin") else "9.9"
+            return json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.5",
+                               "components": [{"type": "library", "version": version}]})
+    add(store, job, "fw-a.bin", b"aaaa", InputKind.binary)
+    add(store, job, "fw-b.bin", b"bbbb", InputKind.binary)
+    result = run(store, job, make_deps(runner=Nameless()))
+    assert len(result.document.components) == 2 and result.conflicts == ()
 
 
 _PIPELINE_PROBE = r"""
@@ -1261,3 +1303,239 @@ def test_run_start_removes_only_other_workdirs_and_a_failed_removal_is_a_warning
     assert sorted(p.name for p in work.iterdir()) == ["a" * 32]
     assert "1 leftover extraction director(ies) from an earlier run could not be removed" in result.warnings
     assert names(result) == ["flask", "requests"]
+
+
+# ================================================================ fix round 3
+
+class CountingVuln:
+    """Returns one record per call, failing on the 1-based call numbers in `fail_calls`."""
+    def __init__(self, fail_calls=(), always=False):
+        self.calls, self.fail_calls, self.always = 0, set(fail_calls), always
+
+    def lookup(self, identifier, version):
+        self.calls += 1
+        if self.always or self.calls in self.fail_calls:
+            raise LookupFailed("down")
+        return []
+
+
+def _manifest_with(store, job, n):
+    add(store, job, "requirements.txt", b"".join(f"p{i}==1.0\n".encode() for i in range(n)), InputKind.manifest)
+
+
+class DownKev:
+    def __init__(self):
+        self.calls = 0
+
+    def is_known_exploited(self, vuln_id):
+        self.calls += 1
+        raise LookupFailed("down")
+
+
+def test_a_down_kev_feed_is_called_once_for_a_whole_run_not_once_per_chunk(store, job, make_deps):
+    _manifest_with(store, job, 1000)
+    kev = DownKev()
+    record = VulnRecord(id="CVE-2024-0001", source="osv", aliases=[])
+    deps = make_deps(kev=kev, vuln=FakeVuln([record]))
+    result = run(store, job, deps)
+    assert kev.calls == 1  # five chunks of 200, one attempt
+    assert all(c.lookup_status["vuln"] == "failed" for c in result.document.components)
+    assert any("known-exploited lookup service failed repeatedly" in w for w in result.warnings)
+
+
+def test_the_kev_latch_resets_on_the_next_run(store, job, make_deps):
+    _manifest_with(store, job, 300)
+    kev = DownKev()
+    deps = make_deps(kev=kev, vuln=FakeVuln([VulnRecord(id="CVE-2024-0001", source="osv", aliases=[])]))
+    run(store, job, deps)
+    run(store, job, deps)
+    assert kev.calls == 2
+
+
+def test_a_flaky_vuln_client_failing_briefly_still_enriches_the_others(store, job, make_deps):
+    _manifest_with(store, job, 600)
+    vuln = CountingVuln(fail_calls=range(200, 240))  # 40 in a row: under the breaker's threshold
+    result = run(store, job, make_deps(vuln=vuln))
+    states = [c.lookup_status["vuln"] for c in result.document.components]
+    assert states.count("failed") == 40 and states.count("ok") == 560
+    assert vuln.calls == 600 and not [w for w in result.warnings if "failed repeatedly" in w]
+
+
+def test_the_breaker_opens_after_fifty_consecutive_failures_and_stops_calling(store, job, make_deps):
+    _manifest_with(store, job, 1000)
+    vuln = CountingVuln(always=True)
+    result = run(store, job, make_deps(vuln=vuln))
+    assert vuln.calls == 50
+    assert all(c.lookup_status["vuln"] == "failed" for c in result.document.components)
+    assert sum("vulnerability lookup service failed repeatedly" in w for w in result.warnings) == 1
+    assert sum(g.kind == "lookup_failed" and g.field == "vuln" for g in result.gaps) == 1000
+
+
+def test_a_success_resets_the_consecutive_failure_count(store, job, make_deps):
+    _manifest_with(store, job, 400)
+    vuln = CountingVuln(fail_calls=[n for n in range(1, 400) if n % 50])  # 49 failures, a success, repeat
+    result = run(store, job, make_deps(vuln=vuln))
+    assert vuln.calls == 400 and not [w for w in result.warnings if "failed repeatedly" in w]
+
+
+def test_the_breaker_resets_on_the_next_run(store, job, make_deps):
+    _manifest_with(store, job, 100)
+    vuln = CountingVuln(always=True)
+    run(store, job, make_deps(vuln=vuln))
+    run(store, job, make_deps(vuln=vuln))
+    assert vuln.calls == 100  # 50 + 50
+
+
+def test_the_support_and_kev_guards_use_the_same_breaker_mechanism():
+    class Down:
+        calls = 0
+
+        def lookup(self, name, version):
+            Down.calls += 1
+            raise OSError(CANARY)
+    guard = pipeline._GuardedSupport(Down(), pipeline._Breaker(50))
+    for _ in range(80):
+        with pytest.raises(LookupFailed) as info:
+            guard.lookup("openssl", "1.0")
+    assert Down.calls == 50 and guard.breaker.tripped and CANARY not in repr(info.value)
+
+
+# ---------------------------------------------------------- cache identity
+
+def test_archive_cache_without_the_current_version_is_treated_as_absent(store, job, deps):
+    up = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    run(store, job, deps)
+    blob = f"parsed-{up.id:04d}.json"
+    data = json.loads(store.read_result(job, "alice", blob))
+    assert data["v"] == pipeline.CACHE_VERSION == 1
+    for bad in ({k: v for k, v in data.items() if k != "v"}, {**data, "v": 2}):
+        store.write_result(job, "alice", blob, json.dumps(bad).encode())
+        result = run(store, job, deps)
+        assert outcome(result, up).reason == "source_purged"
+        assert [g.field for g in result.gaps if g.kind == "unsupported_input"] == [f"upload:{up.id}"]
+
+
+# --------------------------------------------------- loading stored results
+
+def test_load_result_refuses_a_result_over_32_mib(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    monkeypatch.setattr(pipeline, "MAX_LOAD_BYTES", 100)
+    with pytest.raises(ResultTooLarge, match="^result too large to load$"):
+        load_result(store, job, "alice")
+    assert pipeline.MAX_LOAD_BYTES != 32 * 1024 * 1024  # patched; the real constant is checked below
+    monkeypatch.undo()
+    assert pipeline.MAX_LOAD_BYTES == 32 * 1024 * 1024
+    assert load_result(store, job, "alice") is not None
+
+
+def test_summary_matches_the_result_without_loading_its_arrays(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    add(store, job, "bad.json", b"x", InputKind.existing_sbom)
+    save_answers(store, job, "alice", {"local_patches": Answer(name="patched")})
+    result = run(store, job, deps)
+    monkeypatch.setattr(pipeline.SbomDocument, "model_validate",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded the document")))
+    summary = pipeline.load_result_summary(store, job, "alice")
+    assert (summary.device_name, summary.build_version, summary.created) == (
+        "Pump X", "1.0", result.document.created)
+    assert summary.completeness == result.completeness
+    assert (summary.component_count, summary.gap_count, summary.conflict_count) == (
+        len(result.document.components), len(result.gaps), len(result.conflicts))
+    assert summary.warnings == result.warnings and summary.local_patch_notes == result.local_patch_notes
+    assert summary.outcomes == result.outcomes
+
+
+def test_summary_is_none_before_any_run(store, job):
+    assert pipeline.load_result_summary(store, job, "alice") is None
+
+
+def test_missing_or_mismatched_summary_is_a_constant_error(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    good = store.read_result(job, "alice", "summary.json")
+    store.write_result(job, "alice", "summary.json", good.replace(b'"result_size": ', b'"result_size": 1'))
+    with pytest.raises(JobError, match="^stored result summary is unavailable$"):
+        pipeline.load_result_summary(store, job, "alice")
+    (store._job_dir(job) / "results" / "summary.json").unlink()
+    with pytest.raises(JobError, match="^stored result summary is unavailable$"):
+        pipeline.load_result_summary(store, job, "alice")
+
+
+def test_result_is_written_before_its_summary(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    order = []
+    real = JobStore.write_result
+    monkeypatch.setattr(JobStore, "write_result",
+                        lambda self, j, o, name, data, **kw: (order.append(name), real(self, j, o, name, data, **kw))[1])
+    run(store, job, deps)
+    assert order == ["result.json", "summary.json"]
+
+
+def test_read_result_bytes_serves_the_stored_file_untouched(store, job, deps):
+    assert pipeline.read_result_bytes(store, job, "alice") is None
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    assert pipeline.read_result_bytes(store, job, "alice") == store.read_result(job, "alice", "result.json")
+
+
+# --------------------------------------------------- big CycloneDX memory
+
+_SBOM_PROBE = r"""
+import json, resource, sys, time, tempfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+sys.path[:0] = [sys.argv[1]]
+from fda_sbom.jobs import InputKind, JobStore, pipeline
+from fda_sbom.jobs.errors import JobError
+class Vuln:
+    def lookup(self, i, v): return []
+class Kev:
+    def is_known_exploited(self, i): return False
+class Support:
+    def lookup(self, n, v): return None
+mode = sys.argv[2]
+if mode == "hostile":  # just under 20 MiB of countless empty entries
+    body = ('{"bomFormat":"CycloneDX","components":[' + ",".join(["{}"] * 6_900_000) + "]}").encode()
+else:  # a legitimate SBOM of 90,000 real components
+    parts = ['{"type":"library","name":"lib%d","version":"1.%d.0","purl":"pkg:npm/lib%d@1.%d.0","supplier":{"name":"Acme"}}' % (i, i % 50, i, i % 50) for i in range(90_000)]
+    body = ('{"bomFormat":"CycloneDX","specVersion":"1.5","components":[' + ",".join(parts) + "]}").encode()
+    del parts
+store = JobStore(Path(tempfile.mkdtemp()) / "data")
+job = store.create_job("a", "Pump", "1")
+store.add_upload(job, "a", "big.cdx.json", body, InputKind.existing_sbom)
+size = len(body)
+del body
+deps = Dependencies = pipeline.Dependencies(Vuln(), Kev(), Support(), None, None, date(2026, 11, 23),
+                                            lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+start = time.monotonic()
+result = pipeline.run_pipeline(store, job, "a", deps)
+out = result.outcomes[0]
+print(json.dumps({"bytes": size, "components": len(result.document.components), "reason": out.reason,
+                  "seconds": time.monotonic() - start,
+                  "delta_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base) / 1024}))
+"""
+
+
+def _sbom_probe(mode):
+    import subprocess as sp
+    import sys
+    out = sp.run([sys.executable, "-c", _SBOM_PROBE, str(Path(__file__).parents[2] / "src"), mode],
+                 capture_output=True, text=True, check=True, timeout=900).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+@pytest.mark.slow
+def test_a_20_mib_cyclonedx_of_empty_entries_is_refused_within_600_mb():
+    result = _sbom_probe("hostile")
+    print(result)
+    assert result["reason"] == "over_component_limit" and result["components"] == 0, result
+    assert result["bytes"] > 19 * 2**20 and result["delta_mb"] < 600, result
+
+
+@pytest.mark.slow
+def test_a_90000_component_cyclonedx_through_the_whole_pipeline_stays_bounded():
+    result = _sbom_probe("legit")
+    print(result)
+    assert result["components"] == 90_000 and result["delta_mb"] < 700, result
