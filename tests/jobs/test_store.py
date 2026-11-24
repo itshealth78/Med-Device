@@ -1159,3 +1159,13 @@ def test_owner_byte_quota_ignores_other_owners_and_is_freed_by_deletion(store):
     store.delete_job(a, "alice")
     a2 = store.create_job("alice", "A2", "1")
     store.add_upload(a2, "alice", "a3.txt", b"x" * 100, InputKind.manifest, max_owner_bytes=100)
+
+
+def test_purged_uploads_no_longer_count_against_the_owner_byte_quota(store):
+    job = store.create_job("alice", "A", "1")
+    store.add_upload(job, "alice", "src.zip", b"x" * 90, InputKind.source_archive, max_owner_bytes=100)
+    with pytest.raises(StorageLimitReached):
+        store.add_upload(job, "alice", "m.txt", b"y" * 20, InputKind.manifest, max_owner_bytes=100)
+    store.purge_source_archives(job, "alice")
+    store.add_upload(job, "alice", "m.txt", b"y" * 20, InputKind.manifest, max_owner_bytes=100)
+    assert store.owner_usage("alice") == (1, 20)

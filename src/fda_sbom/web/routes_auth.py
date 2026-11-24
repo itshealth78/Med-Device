@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import logging
 import math
 import unicodedata
@@ -23,10 +24,11 @@ REGISTER_MESSAGES = {
 }
 
 
-def _email_hash(raw: str) -> str:
-    """Log identity for an address: never the address itself."""
+def _email_hash(request: Request, raw: str) -> str:
+    """Log and rate-limit identity for an address: HMAC keyed by a subkey of the server secret, so
+    it cannot be guessed offline from candidate addresses (or from a password typed in the field)."""
     folded = unicodedata.normalize("NFKC", raw).casefold().strip()[:300]
-    return hashlib.sha256(folded.encode()).hexdigest()[:12]
+    return hmac.new(deps_of(request).log_key, folded.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def _presession(request: Request):
@@ -89,12 +91,12 @@ async def login(request: Request):
     email, password = fields.get("email", ""), fields.get("password", "")
     ip = peer_ip(request)
     # unknown client address: the per-account bucket must not be fresh for every request
-    pair = _email_hash(email) if ip == UNKNOWN_IP else f"{ip}|{_email_hash(email)}"
+    pair = _email_hash(request, email) if ip == UNKNOWN_IP else f"{ip}|{_email_hash(request, email)}"
     # reserve both tokens atomically BEFORE the slow password check: concurrent attempts cannot all pass
     _blocked(deps.limiter.reserve((deps.limiter.login_pair, pair), (deps.limiter.login_ip, ip)))
     user = await run_in_threadpool(deps.users.authenticate, email, password)
     if user is None:  # the reservation stands: a failure costs one token from each
-        log.info("auth event=login_failed email_hash=%s", _email_hash(email))
+        log.info("auth event=login_failed email_hash=%s", _email_hash(request, email))
         return _form_page(request, "login.html.j2", status=401, error=LOGIN_FAILED)
     deps.limiter.login_pair.reset(pair)  # success refunds the pair and the IP token
     deps.limiter.login_ip.refund(ip)
@@ -138,7 +140,7 @@ async def register(request: Request):
     fields = await read_form(request)
     _presession_form(request, fields)
     email, password = fields.get("email", ""), fields.get("password", "")
-    ip, email_key = peer_ip(request), _email_hash(email)
+    ip, email_key = peer_ip(request), _email_hash(request, email)
     _blocked(deps.limiter.reserve((deps.limiter.register_ip, ip), (deps.limiter.register_email, email_key)))
     normalized = normalize_email(email)
     problem = "email" if normalized is None else password_problem(password, normalized)

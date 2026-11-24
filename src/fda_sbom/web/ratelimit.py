@@ -90,16 +90,32 @@ class RateLimiter:
 UNKNOWN_IP = "unknown"  # one shared key for requests whose client address cannot be determined
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_COMPAT = ipaddress.ip_network("::/96")
+
+
 def _bucket_key(host: str) -> str | None:
-    """A rate-limit key for an address: IPv4 as is, IPv6 by its /64 (a host controls a whole /64,
-    so per-address buckets would be free to rotate)."""
+    """A rate-limit key for an address. IPv4 as is; IPv6 that embeds an IPv4 address (mapped,
+    compatible, NAT64, 6to4, Teredo client) by that IPv4 address, so unrelated clients behind
+    one translator do not share a /64 and one IPv4 host cannot spread over many /64s; any other
+    IPv6 by its /64 (a host controls a whole /64, so per-address buckets would be free to rotate)."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return None
-    if ip.version == 6:
-        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
-    return str(ip)
+    if ip.version == 4:
+        return str(ip)
+    if ip.ipv4_mapped:
+        return str(ip.ipv4_mapped)
+    if ip in _COMPAT and int(ip) > 1:  # ::a.b.c.d (but not :: and ::1)
+        return str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    if ip in _NAT64:
+        return str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    if ip.sixtofour:
+        return str(ip.sixtofour)
+    if ip.teredo:
+        return str(ip.teredo[1])
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False))
 
 
 def _entry_ip(entry: str) -> str | None:

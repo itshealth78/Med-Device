@@ -107,6 +107,7 @@ class WebDeps:
     env: Environment
     errors: ErrorPages
     gate: UploadGate
+    log_key: bytes  # subkey of the server secret for log/rate-limit email identifiers
     now: Any
     deps_factory: Any = None  # 13b: builds pipeline Dependencies
     xff_warned: float = float("-inf")  # when the last missing-X-Forwarded-For warning was logged

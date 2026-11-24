@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -33,6 +35,7 @@ def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory
         log.warning("registration enabled without email verification")
     store = store or JobStore(config.data_dir, now=now, max_upload_bytes=config.max_upload_bytes)
     users = UserStore(config.data_dir, now=now)
+    secret = load_secret_key(config.data_dir)
     env = Environment(loader=FileSystemLoader(HERE / "templates"), undefined=StrictUndefined,
                       autoescape=select_autoescape(enabled_extensions=("j2",), default=True,
                                                    default_for_string=True))
@@ -42,7 +45,7 @@ def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory
         config=config, users=users,
         sessions=SessionStore(users, idle=timedelta(minutes=config.session_idle_minutes),
                               absolute=timedelta(hours=config.session_absolute_hours)),
-        form_tokens=FormTokens(load_secret_key(config.data_dir), now),
+        form_tokens=FormTokens(secret, now), log_key=hmac.new(secret, b"log-email-v1", hashlib.sha256).digest(),
         limiter=RateLimiter(config, now), store=store, env=env, errors=errors,
         gate=UploadGate(config.concurrent_uploads), now=now, deps_factory=deps_factory)
     app.include_router(routes_auth.router)

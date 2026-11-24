@@ -121,6 +121,29 @@ def test_too_few_entries_for_the_proxy_count_is_the_unknown_key():
     assert client_ip(_scope("10.0.0.9", "1.2.3.4"), PROXIED2) == UNKNOWN_IP
 
 
+@pytest.mark.parametrize("address,key", [
+    ("::ffff:1.2.3.4", "1.2.3.4"),  # IPv4-mapped
+    ("::ffff:5.6.7.8", "5.6.7.8"),
+    ("::1.2.3.4", "1.2.3.4"),  # IPv4-compatible
+    ("64:ff9b::1.2.3.4", "1.2.3.4"),  # NAT64
+    ("64:ff9b::5.6.7.8", "5.6.7.8"),
+    ("2002:0102:0304::1", "1.2.3.4"),  # 6to4: the embedded IPv4 host
+    ("2002:0102:0304:ffff::9", "1.2.3.4"),  # ...whatever /64 it uses
+    ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "192.0.2.45"),  # Teredo client (obfuscated, de-obfuscated)
+    ("::1", "::/64"),  # loopback is an ordinary address, not IPv4-compatible
+    ("::", "::/64"),
+])
+def test_ipv6_addresses_embedding_ipv4_are_keyed_by_that_ipv4_address(address, key):
+    assert client_ip(_scope(address), WebConfig(data_dir="x")) == key
+    assert client_ip(_scope("10.0.0.9", f"6.6.6.6, [{address}]:80"), PROXIED) == key
+
+
+def test_distinct_mapped_addresses_do_not_share_a_bucket_and_match_plain_ipv4():
+    cfg = WebConfig(data_dir="x")
+    a, b = client_ip(_scope("::ffff:1.2.3.4"), cfg), client_ip(_scope("::ffff:5.6.7.8"), cfg)
+    assert a != b and a == client_ip(_scope("1.2.3.4"), cfg)
+
+
 def test_ipv6_peers_share_a_bucket_per_64():
     cfg = WebConfig(data_dir="x")
     assert client_ip(_scope("2001:db8::1"), cfg) == client_ip(_scope("2001:db8::ffff"), cfg) == "2001:db8::/64"
@@ -272,3 +295,33 @@ def test_behind_a_proxy_the_proxy_appended_address_keys_the_limit(tmp_path, cloc
     assert same == [401, 401, 429]  # the spoofed left part is ignored
     other = _fail(client, headers={"X-Forwarded-For": "9.9.9.9, 5.6.7.8"})
     assert other.status_code == 401  # a different real client has its own bucket
+
+
+def test_logged_email_identifier_is_keyed_stable_and_not_a_plain_hash(app, client, caplog):
+    import hashlib
+    import logging
+    add_user(app, EMAIL)
+
+    def logged(email):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="fda_sbom.web"):
+            _fail(client, email)
+        (line,) = [r.getMessage() for r in caplog.records if "login_failed" in r.getMessage()]
+        return line.split("email_hash=")[1]
+
+    first, again, other = logged(EMAIL), logged(EMAIL.upper()), logged("someone@example.com")
+    assert first == again and first != other and len(first) == 16
+    assert first != hashlib.sha256(EMAIL.encode()).hexdigest()[:len(first)]
+    assert logged("correct horse battery") not in (hashlib.sha256(b"correct horse battery").hexdigest()[:16],)
+
+
+def test_the_email_identifier_depends_on_the_server_secret(tmp_path, clock, caplog):
+    import logging
+    seen = []
+    for name in ("a", "b"):
+        app = create_app(WebConfig(data_dir=tmp_path / name), now=clock)
+        with caplog.at_level(logging.INFO, logger="fda_sbom.web"):
+            caplog.clear()
+            _fail(new_client(app))
+        seen.append([r.getMessage() for r in caplog.records if "login_failed" in r.getMessage()][0])
+    assert seen[0] != seen[1]
