@@ -1,0 +1,28 @@
+{% import "macros.html.j2" as m %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}FDA SBOM{% endblock %} - FDA SBOM</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <nav>
+    <a class="brand" href="/">FDA SBOM</a>
+    {% if user %}
+    <a href="/jobs">Jobs</a>
+    <span class="who">{{ user.email | truncate(60, True) }}</span>
+    <form method="post" action="/logout" class="inline">{{ m.csrf_field(csrf) }}<button type="submit">Sign out</button></form>
+    {% else %}
+    <a href="/login">Sign in</a>
+    {% if allow_registration %}<a href="/register">Register</a>{% endif %}
+    {% endif %}
+  </nav>
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

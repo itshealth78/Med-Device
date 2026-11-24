@@ -1,0 +1,12 @@
+{% extends "base.html.j2" %}
+{% block title %}New job{% endblock %}
+{% block content %}
+<h1>New job</h1>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/jobs">
+  {{ m.csrf_field(csrf) }}
+  <label>Device name <input type="text" name="device_name" required maxlength="200"></label>
+  <label>Build version <input type="text" name="build_version" maxlength="200"></label>
+  <button type="submit">Create job</button>
+</form>
+{% endblock %}

@@ -1,0 +1,23 @@
+:root { color-scheme: light dark; --fg: #1b1f24; --bg: #fafafa; --accent: #0b5cad; --err: #b00020; --line: #c8ccd0; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e8eaed; --bg: #16191d; --accent: #6cb2f5; --err: #ff8a95; --line: #3a3f45; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+header { border-bottom: 1px solid var(--line); padding: 0.5rem 1rem; }
+nav { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+.brand { font-weight: 700; }
+.who { margin-left: auto; }
+main { max-width: 52rem; margin: 0 auto; padding: 1rem; }
+a { color: var(--accent); }
+label { display: block; margin: 0.75rem 0; }
+input, select, button { font: inherit; padding: 0.4rem 0.6rem; max-width: 100%; }
+form.inline { display: inline; margin: 0; }
+button, .button { cursor: pointer; border: 1px solid var(--accent); background: transparent; color: var(--accent); border-radius: 4px; padding: 0.4rem 0.8rem; text-decoration: none; display: inline-block; }
+button.danger { border-color: var(--err); color: var(--err); }
+.error { color: var(--err); font-weight: 600; }
+.meta, .ref { opacity: 0.75; font-size: 0.9rem; }
+.jobs { list-style: none; padding: 0; }
+.jobs li { padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
+table { border-collapse: collapse; width: 100%; overflow-wrap: anywhere; }
+th, td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--line); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+dt { font-weight: 600; }

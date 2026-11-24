@@ -1,0 +1,16 @@
+{% extends "base.html.j2" %}
+{% block title %}Jobs{% endblock %}
+{% block content %}
+<h1>Your jobs</h1>
+<p><a class="button" href="/jobs/new">New job</a></p>
+{% if jobs %}
+<ul class="jobs">
+{% for job in jobs %}
+  <li><a href="/jobs/{{ job.id }}">{{ job.device_name | truncate(80, True) }}</a>
+    <span class="meta">build {{ job.build_version | truncate(40, True) }} &middot; {{ job.status }} &middot; {{ job.created.strftime('%Y-%m-%d %H:%M') }} UTC</span></li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No jobs yet.</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,137 @@
+import pytest
+
+from fda_sbom.jobs import JobStore
+from web_helpers import new_client, new_job, page_csrf, signed_in
+
+XSS = ['<script>alert(1)</script>', '"><img src=x onerror=alert(1)>']
+BAD_IDS = ["../x", "0" * 31, "A" * 32, "0" * 31 + "%00", "..%2f..%2fetc", "0" * 33]
+
+
+def test_root_redirects_by_login_state(app, client):
+    assert client.get("/").headers["location"] == "/login"
+    signed = signed_in(app)
+    r = signed.get("/")
+    assert (r.status_code, r.headers["location"]) == (303, "/jobs")
+
+
+def test_job_pages_require_a_session(client):
+    assert client.get("/jobs").headers["location"] == "/login"
+    assert client.post("/jobs", data={"device_name": "x"}).status_code == 401
+
+
+def test_create_job_and_view_detail(app):
+    client = signed_in(app)
+    job = new_job(client, "Infusion Pump", "2.1.0")
+    page = client.get(f"/jobs/{job}")
+    assert page.status_code == 200
+    for text in ("Infusion Pump", "2.1.0", "open", "next step"):
+        assert text in page.text
+    for kind in ("manifest", "existing_sbom", "container", "binary", "source_archive", "document"):
+        assert f'<option value="{kind}">' in page.text
+    assert "questionnaire" not in page.text.split('name="kind"')[1].split("</select>")[0]
+    assert 'enctype="multipart/form-data"' in page.text
+
+
+def test_job_creation_validates_names(app):
+    client = signed_in(app)
+    token = page_csrf(client, "/jobs/new")
+    for data in ({"device_name": "  ", "build_version": "1"},
+                 {"device_name": "x" * 201, "build_version": "1"},
+                 {"device_name": "x", "build_version": "v" * 201},
+                 {"build_version": "1"}):
+        r = client.post("/jobs", data={"csrf": token, **data})
+        assert r.status_code == 400, data
+    assert client.get("/jobs").text.count("<li>") == 0
+
+
+def test_list_shows_only_own_jobs(app):
+    alice, bob = signed_in(app), signed_in(app, "bob@example.com")
+    new_job(alice, "Alice Pump")
+    new_job(bob, "Bob Ventilator")
+    mine = alice.get("/jobs").text
+    assert "Alice Pump" in mine and "Bob Ventilator" not in mine
+
+
+def test_other_users_job_is_indistinguishable_from_an_unknown_one(app):
+    alice, bob = signed_in(app), signed_in(app, "bob@example.com")
+    job = new_job(alice)
+    unknown = "f" * 32
+    token = page_csrf(bob, "/jobs/new")
+    for call in (lambda j: bob.get(f"/jobs/{j}"),
+                 lambda j: bob.post(f"/jobs/{j}/delete", data={"csrf": token}),
+                 lambda j: bob.delete(f"/jobs/{j}", headers={"X-CSRF-Token": token}),
+                 lambda j: bob.post(f"/jobs/{j}/uploads", data={"csrf": token})):
+        foreign, absent = call(job), call(unknown)
+        assert foreign.status_code == absent.status_code == 404
+        assert foreign.text == absent.text
+    assert alice.get(f"/jobs/{job}").status_code == 200
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_malformed_job_ids_get_the_same_404(app, bad):
+    client = signed_in(app)
+    reference = client.get("/jobs/" + "e" * 32)
+    r = client.get(f"/jobs/{bad}")
+    assert r.status_code == 404 and r.text == reference.text
+
+
+def test_delete_removes_the_data_directory(app):
+    client = signed_in(app)
+    job = new_job(client)
+    directory = app.state.deps.store._root / job
+    assert directory.is_dir()
+    r = client.post(f"/jobs/{job}/delete", data={"csrf": page_csrf(client, "/jobs/new")})
+    assert (r.status_code, r.headers["location"]) == (303, "/jobs")
+    assert not directory.exists() and client.get(f"/jobs/{job}").status_code == 404
+
+
+def test_api_delete_removes_the_job(app):
+    client = signed_in(app)
+    job = new_job(client)
+    r = client.delete(f"/jobs/{job}", headers={"X-CSRF-Token": page_csrf(client, "/jobs/new")})
+    assert r.status_code == 204 and not (app.state.deps.store._root / job).exists()
+
+
+@pytest.mark.parametrize("payload", XSS)
+def test_customer_text_is_escaped_on_every_page(app, payload):
+    client = signed_in(app)
+    job = new_job(client, payload, payload)
+    pages = [client.get(p).text for p in ("/jobs", f"/jobs/{job}", "/jobs/new")]
+    for html in pages:
+        assert "<script" not in html and "<img" not in html
+    assert "&lt;" in pages[0] and "&lt;" in pages[1]
+
+
+def test_failed_login_page_and_error_pages_do_not_echo_input(app, client):
+    r = client.get("/<script>alert(1)</script>")
+    assert "<script" not in r.text
+
+
+def test_long_values_are_truncated_for_display(app):
+    client = signed_in(app)
+    new_job(client, "N" * 200, "1")
+    assert "N" * 200 not in client.get("/jobs").text
+    assert "N" * 60 in client.get("/jobs").text
+
+
+def test_registration_can_be_disabled(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    app = create_app(WebConfig(data_dir=tmp_path / "d", allow_registration=False), now=clock)
+    c = new_client(app)
+    assert c.get("/register").status_code == 404
+    assert c.post("/register", data={"email": "a@b.co"}).status_code == 404
+    assert "/register" not in c.get("/login").text
+
+
+def test_store_errors_map_to_constant_responses(app, monkeypatch):
+    from fda_sbom.jobs import JobError
+    client = signed_in(app)
+    job = new_job(client)
+
+    def boom(*a, **k):
+        raise JobError("customer-secret.txt")
+
+    monkeypatch.setattr(JobStore, "list_uploads", boom)
+    r = client.get(f"/jobs/{job}")
+    assert r.status_code == 500 and "customer-secret" not in r.text

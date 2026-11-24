@@ -1054,3 +1054,20 @@ def test_future_schema_version_is_still_refused(tmp_path):
     conn.close()
     with pytest.raises(JobError, match="^unsupported job store schema version$"):
         JobStore(data)
+
+
+def test_list_jobs_is_owner_scoped_and_newest_first(store, clock):
+    first = store.create_job("alice", "Pump A", "1")
+    clock.t += timedelta(seconds=5)
+    second = store.create_job("alice", "Pump B", "2")
+    store.create_job("bob", "Foreign", "9")
+    assert [j.id for j in store.list_jobs("alice")] == [second, first]
+    assert [j.device_name for j in store.list_jobs("bob")] == ["Foreign"]
+    assert store.list_jobs("nobody") == []
+
+
+def test_list_jobs_honours_the_limit(store, clock):
+    for n in range(3):
+        clock.t += timedelta(seconds=1)
+        store.create_job("alice", f"Pump {n}", "1")
+    assert [j.device_name for j in store.list_jobs("alice", limit=2)] == ["Pump 2", "Pump 1"]

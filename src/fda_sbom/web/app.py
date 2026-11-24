@@ -1,0 +1,51 @@
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from fastapi import FastAPI
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.staticfiles import StaticFiles
+
+from ..jobs import JobStore
+from ..jobs.store import utc_now
+from . import routes_auth, routes_jobs
+from .config import WebConfig
+from .ratelimit import RateLimiter
+from .security import (ErrorPages, SecurityMiddleware, UploadGate, WebDeps, install_error_handlers)
+from .sessions import FormTokens, SessionStore, load_secret_key
+from .users import UserStore
+
+HERE = Path(__file__).parent
+
+
+def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory: Callable | None = None,
+               now: Callable[[], datetime] = utc_now) -> FastAPI:
+    """Build the application from explicit dependencies; no module-level state. Raises
+    ConfigError (constant text) for an unsafe configuration, e.g. no trusted hosts.
+
+    Deploy with `uvicorn --no-server-header --no-access-log` (the app logs its own constant access
+    line; uvicorn's would carry raw paths) behind TLS, one process (rate limits are in-process)."""
+    config.validate()
+    store = store or JobStore(config.data_dir, now=now, max_upload_bytes=config.max_upload_bytes)
+    users = UserStore(config.data_dir, now=now)
+    env = Environment(loader=FileSystemLoader(HERE / "templates"), undefined=StrictUndefined,
+                      autoescape=select_autoescape(enabled_extensions=("j2",), default=True,
+                                                   default_for_string=True))
+    errors = ErrorPages(env)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.state.deps = WebDeps(
+        config=config, users=users,
+        sessions=SessionStore(users, idle=timedelta(minutes=config.session_idle_minutes),
+                              absolute=timedelta(hours=config.session_absolute_hours)),
+        form_tokens=FormTokens(load_secret_key(config.data_dir), now),
+        limiter=RateLimiter(config, now), store=store, env=env, errors=errors,
+        gate=UploadGate(config.concurrent_uploads), now=now, deps_factory=deps_factory)
+    app.include_router(routes_auth.router)
+    app.include_router(routes_jobs.router)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    install_error_handlers(app, errors)
+    # last added is outermost: security headers wrap the host check, and both wrap the routes
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(config.trusted_hosts))
+    app.add_middleware(SecurityMiddleware, config=config, errors=errors)
+    return app

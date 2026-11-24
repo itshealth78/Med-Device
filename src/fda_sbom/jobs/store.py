@@ -412,6 +412,16 @@ class JobStore:
             return _job(self._owned(conn, job_id, owner_id))
 
     @_guarded
+    def list_jobs(self, owner_id: str, limit: int = 200) -> list[JobRecord]:
+        """The owner's jobs, newest first. Owner-scoped in SQL: no foreign row is ever read."""
+        if not isinstance(owner_id, str):
+            return []
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM jobs WHERE owner_id = ? ORDER BY created DESC, rowid DESC LIMIT ?",
+                                (owner_id, max(1, int(limit)))).fetchall()
+        return [_job(r) for r in rows]
+
+    @_guarded
     def set_keep_source(self, job_id: str, owner_id: str, keep: bool) -> None:
         _check_id(job_id)
         with self._conn(write=True) as conn:
