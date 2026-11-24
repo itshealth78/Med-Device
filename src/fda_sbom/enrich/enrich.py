@@ -8,13 +8,12 @@ from fda_sbom.enrich.clients import (
     split_purl_version,
     support_slug,
 )
-from fda_sbom.model import Component, Reason, UnknownInfo, Vulnerability
+from fda_sbom.model import MAX_VULNS_PER_COMPONENT, Component, Reason, UnknownInfo, Vulnerability
 
 _NO_IDENTIFIER = "no package identifier available for vulnerability lookup"
 _IDS_DROPPED = ("vulnerability identifier(s) from the lookup service did not match "
                 "the expected format and were discarded")
 _VERSION_DIFFERS = "purl version differs from component version; results are for the component version"
-MAX_VULNS_PER_COMPONENT = 500
 _TRUNCATED = (f"more than {MAX_VULNS_PER_COMPONENT} vulnerabilities were found; "
               "the rest were not kept")
 _NO_PRODUCT = "no known product mapping for support status"
@@ -105,9 +104,10 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
         c.lookup_status["vuln"] = "failed"
         return
     dropped = 0
-    truncated = False
+    fresh: list[Vulnerability] = []  # new to this component; bounded by the response size cap
     complete = True
     known = {v.id: i for i, v in enumerate(c.vulnerabilities)}
+    fresh_at: dict[str, int] = {}
     for record in records:
         ids = [record.id, *record.aliases]
         valid = [i for i in ids if VULN_ID_PATTERN.match(i)]
@@ -124,11 +124,19 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
             c.vulnerabilities[known[record.id]] = new.model_copy(
                 update={"customer_rationale": old.customer_rationale,
                         "in_kev": in_kev or old.in_kev})
-        elif len(c.vulnerabilities) >= MAX_VULNS_PER_COMPONENT:
-            truncated = True  # memory and result size must not grow with a hostile or noisy feed
+        elif record.id in fresh_at:  # the same id twice in one feed: one entry, KEV if either is
+            old_new = fresh[fresh_at[record.id]]
+            fresh[fresh_at[record.id]] = new.model_copy(update={"in_kev": in_kev or old_new.in_kev})
         else:
-            known[record.id] = len(c.vulnerabilities)
-            c.vulnerabilities.append(new)
+            fresh_at[record.id] = len(fresh)
+            fresh.append(new)
+    # Memory and result size must not grow with a noisy or hostile feed: keep at most
+    # MAX_VULNS_PER_COMPONENT, and when something must go, never a known-exploited entry
+    # before a plain one (stable sort: feed order within each group).
+    fresh.sort(key=lambda v: not v.in_kev)
+    room = max(MAX_VULNS_PER_COMPONENT - len(c.vulnerabilities), 0)
+    truncated = len(fresh) > room
+    c.vulnerabilities += fresh[:room]
     purl_version = split_purl_version(purl)[1]
     if purl_version is not None and purl_version != c.version:
         c.unknown_fields["vuln_lookup"] = UnknownInfo(reason=Reason.unknown,

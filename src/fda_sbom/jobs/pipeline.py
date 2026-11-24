@@ -56,8 +56,13 @@ MAX_UNKNOWN_ID_WARNINGS = 20
 # typical five gaps): 50,000 give about 90 MB, leaving headroom under the 160 MiB result cap for
 # vulnerabilities. 100,000 minimal components already exceeded the cap.
 MAX_COMPONENTS = 50_000
-EST_COMPONENT_BYTES = 1_800
-EST_VULN_BYTES = 250
+# Result size estimate while the job runs: the REAL serialized size of every collected component,
+# plus what the gaps (about five per component, 300 bytes each) and vulnerabilities (150 bytes
+# each) will add. A fixed per-component figure underestimated components with many hashes and
+# licenses by up to 7x.
+EST_GAPS_PER_COMPONENT = 5
+EST_GAP_BYTES = 300
+EST_VULN_BYTES = 150
 ENRICH_CHUNK = 200  # components per heartbeat while enriching
 MAX_PARSE_BYTES = 20 * 1024 * 1024  # a manifest or SBOM larger than this is never read
 MAX_WALK_ENTRIES = 100_000
@@ -142,6 +147,7 @@ class _Run:
     deps: Dependencies
     token: str
     collected: int = 0  # components gathered so far in this run
+    est_bytes: int = 0  # serialized size of the components gathered so far
 
     def remaining(self) -> int:
         return max(MAX_COMPONENTS - self.collected, 0)
@@ -559,6 +565,15 @@ def _stage(name: str, func, *args):
         raise PipelineFailed(name)
 
 
+def _component_bytes(components: list[Component]) -> int:
+    return sum(len(c.model_dump_json()) for c in components)
+
+
+def _estimated_result_bytes(run: _Run, components: int, vulnerabilities: int) -> int:
+    return (run.est_bytes + components * EST_GAPS_PER_COMPONENT * EST_GAP_BYTES
+            + vulnerabilities * EST_VULN_BYTES)
+
+
 def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]:
     store, job, deps = run.store, run.job, run.deps
     components: list[Component] = []
@@ -575,6 +590,10 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         run.collected = len(components)
         if run.collected > MAX_COMPONENTS:
             raise JobTooLarge(TOO_LARGE)
+        run.est_bytes += _component_bytes(parsed.components)
+        # stop before the next upload is parsed: the result could not be stored anyway
+        if _estimated_result_bytes(run, run.collected, 0) > store_module.MAX_RESULT_BYTES:
+            raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
         warnings += parsed.warnings
         if outcome.status == "parsed":
             kinds.add(upload.kind.value)
@@ -614,14 +633,14 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         for start in range(0, total, ENRICH_CHUNK):
             run.beat()
             # fail before the memory is spent: the result would not fit its cap
-            if total * EST_COMPONENT_BYTES + vulnerabilities * EST_VULN_BYTES > store_module.MAX_RESULT_BYTES:
+            if _estimated_result_bytes(run, total, vulnerabilities) > store_module.MAX_RESULT_BYTES:
                 raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
             chunk = pending[start:start + ENRICH_CHUNK]
             enriched_chunk = enrich_module.enrich(chunk, *guards, deps.today)
             vulnerabilities += sum(len(c.vulnerabilities) for c in enriched_chunk)
             out += enriched_chunk
             pending[start:start + ENRICH_CHUNK] = [None] * len(chunk)
-        if total * EST_COMPONENT_BYTES + vulnerabilities * EST_VULN_BYTES > store_module.MAX_RESULT_BYTES:
+        if _estimated_result_bytes(run, total, vulnerabilities) > store_module.MAX_RESULT_BYTES:
             raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
         return out
     enriched = _stage("enrich", enrich_in_chunks, merged)
@@ -806,6 +825,26 @@ def _sha256_of(handle: ResultHandle) -> str:
     while chunk := handle.fileobj.read(1 << 20):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def open_verified_result(store: JobStore, job_id: str, owner_id: str) -> ResultHandle:
+    """A handle on result.json whose sha256 was verified against the summary ON THAT SAME HANDLE
+    (then rewound), so the bytes a download streams are the bytes that were checked even if a
+    newer run replaces the file meanwhile. ResultUnreadable (constant) on any mismatch."""
+    summary = load_result_summary(store, job_id, owner_id)
+    if summary is None:
+        raise ResultUnreadable(NO_SUMMARY)
+    handle = open_result(store, job_id, owner_id)
+    if handle is None:
+        raise ResultUnreadable(NO_SUMMARY)
+    try:
+        if _sha256_of(handle) != summary.result_sha256:
+            raise ResultUnreadable(NO_SUMMARY)
+        handle.fileobj.seek(0)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
 
 
 def load_result_summary(store: JobStore, job_id: str, owner_id: str, *,

@@ -4,6 +4,9 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 
+MAX_VULNS_PER_COMPONENT = 500  # vulnerabilities kept per component (the rest are flagged vulns_truncated)
+
+
 class Reason(str, Enum):
     unknown = "unknown"
     withheld = "withheld"

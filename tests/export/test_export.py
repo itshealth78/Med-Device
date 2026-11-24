@@ -788,8 +788,9 @@ def test_mixed_document_counts_refs_and_two_sentence_note():
         "Components listed as not covered were NOT assessed for known vulnerabilities; "
         "absence of vulnerability entries for them does not mean none exist. "
         "Components listed as partly covered were only partly assessed (the package "
-        "identifier named a different version than the component, or some vulnerability "
-        "identifiers were dropped as malformed)."]
+        "identifier named a different version than the component, some vulnerability "
+        "identifiers were dropped as malformed, or more vulnerabilities were found than the "
+        "500 kept per component)."]
 
 
 def test_note_is_only_the_partly_sentence_when_nothing_is_not_covered():

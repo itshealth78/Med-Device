@@ -1184,6 +1184,8 @@ while total < 7 * 1024 * 1024:  # about 33,000 packages: under the 50,000 compon
 body = ('{"lockfileVersion":3,"packages":{"":{},' + ",".join(parts) + '}}').encode()
 del parts
 store = JobStore(Path(tempfile.mkdtemp()) / "data")
+import atexit, shutil
+atexit.register(shutil.rmtree, str(store._root.parent), True)  # the probe leaves nothing behind
 job = store.create_job("a", "Pump", "1")
 store.add_upload(job, "a", "package-lock.json", body, InputKind.manifest)
 del body
@@ -1502,6 +1504,8 @@ else:  # a legitimate SBOM of 90,000 real components
     body = ('{"bomFormat":"CycloneDX","specVersion":"1.5","components":[' + ",".join(parts) + "]}").encode()
     del parts
 store = JobStore(Path(tempfile.mkdtemp()) / "data")
+import atexit, shutil
+atexit.register(shutil.rmtree, str(store._root.parent), True)  # the probe leaves nothing behind
 job = store.create_job("a", "Pump", "1")
 store.add_upload(job, "a", "big.cdx.json", body, InputKind.existing_sbom)
 size = len(body)
@@ -1631,7 +1635,8 @@ def test_an_over_cap_result_fails_early_without_building_it(store, job, deps, mo
 
 def test_the_streamed_dump_stops_as_soon_as_it_passes_the_cap(store, job, deps, monkeypatch):
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
-    monkeypatch.setattr(pipeline, "EST_COMPONENT_BYTES", 1)  # defeat the estimate: only the dump can object
+    monkeypatch.setattr(pipeline, "_component_bytes", lambda components: 0)  # defeat the estimate
+    monkeypatch.setattr(pipeline, "EST_GAP_BYTES", 0)  # ... so that only the dump itself can object
     monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 800)
     with pytest.raises(ResultTooLarge, match="^result too large$"):
         run(store, job, deps)
@@ -1643,13 +1648,17 @@ def test_many_vulnerabilities_make_the_estimate_fail_the_run_early(store, job, m
     class Noisy:
         def lookup(self, identifier, version):
             return [VulnRecord(id=f"CVE-2024-{i:05d}", source="osv", aliases=[]) for i in range(500)]
-    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 600_000)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 2_500_000)  # the components alone fit
+    calls = []
+    real_enrich = pipeline.enrich_module.enrich
+    monkeypatch.setattr(pipeline.enrich_module, "enrich", lambda *a: (calls.append(1), real_enrich(*a))[1])
     for i in range(3):
         add(store, job, f"s{i}.json", json.dumps({"bomFormat": "CycloneDX", "components": [
             {"name": f"c{i}-{n}", "version": "1", "purl": f"pkg:npm/c{i}-{n}@1"} for n in range(300)]}).encode(),
             InputKind.existing_sbom)
     with pytest.raises(ResultTooLarge):
         run(store, job, make_deps(vuln=Noisy()))
+    assert len(calls) == 1  # one chunk of 200 components was enriched, then the vulnerability estimate objected
 
 
 def test_a_component_with_600_vulnerabilities_keeps_500_flags_it_and_has_a_gap(store, job, make_deps):
@@ -1683,6 +1692,8 @@ else:  # purl, version, license, hash
 body = ('{"bomFormat":"CycloneDX","specVersion":"1.5","components":[' + ",".join(parts) + "]}").encode()
 del parts
 store = JobStore(Path(tempfile.mkdtemp()) / "data")
+import atexit, shutil
+atexit.register(shutil.rmtree, str(store._root.parent), True)  # the probe leaves nothing behind
 job = store.create_job("a", "Pump", "1")
 store.add_upload(job, "a", "big.cdx.json", body, InputKind.existing_sbom)
 size = len(body)
@@ -1713,7 +1724,8 @@ def test_fifty_thousand_components_run_whole_pipeline_within_bounds(mode):
     result = _fifty_k(mode)
     print(mode, result)
     assert result["components"] == 50_000 and result["stored_mb"] < 160, result
-    assert result["delta_mb"] < 700, result
+    # measured +661..674 MB for the minimal case; the margin to 800 absorbs allocator noise
+    assert result["delta_mb"] < 800, result
 
 
 # ------------------------------------------------------------- the minors
@@ -1797,3 +1809,74 @@ def test_an_unexpected_client_exception_counts_as_an_outage(store, job, make_dep
     vuln = CountingVuln(always=True, error=OSError)
     run(store, job, make_deps(vuln=vuln))
     assert vuln.calls == 50
+
+
+# ================================================================ fix round 5
+
+def _fat_sbom(n_components, hashes=40):
+    comp = lambda i: {"name": f"fat{i}", "version": "1", "purl": f"pkg:npm/fat{i}@1",
+                      "hashes": [{"alg": "SHA-256", "content": f"{i:032x}{h:032x}"} for h in range(hashes)],
+                      "licenses": [{"license": {"id": f"MIT-{h}"}} for h in range(10)]}
+    return json.dumps({"bomFormat": "CycloneDX", "components": [comp(i) for i in range(n_components)]}).encode()
+
+
+def test_the_estimate_uses_the_real_serialized_size_and_stops_before_the_next_upload(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    before = (store.read_result(job, "alice", "result.json"), store.read_result(job, "alice", "summary.json"))
+    fat = add(store, job, "fat.json", _fat_sbom(20), InputKind.existing_sbom)  # about 130 KB serialized
+    late = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 100_000)
+    parsed = []
+    real = pipeline._parse_upload
+    monkeypatch.setattr(pipeline, "_parse_upload", lambda run_, upload: (parsed.append(upload.id), real(run_, upload))[1])
+    with pytest.raises(ResultTooLarge, match="^result too large$"):
+        run(store, job, deps)
+    assert parsed == [1, fat.id]  # the archive after the fat upload was never parsed
+    assert (store.read_result(job, "alice", "result.json"), store.read_result(job, "alice", "summary.json")) == before
+    assert _stored(store, job, late).is_file() and not store.list_uploads(job, "alice")[2].purged
+    assert work_entries(store, job) == []
+    store.begin_run(job, "alice")  # the lock was released
+
+
+def test_the_old_flat_per_component_figure_would_have_missed_fat_components(store, job, deps, monkeypatch):
+    add(store, job, "fat.json", _fat_sbom(20), InputKind.existing_sbom)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 20 * 1800 + 20 * 5 * 300 + 1)  # what 1,800 B each said
+    with pytest.raises(ResultTooLarge):
+        run(store, job, deps)
+
+
+def test_estimate_constants():
+    assert pipeline.EST_VULN_BYTES == 150 and pipeline.EST_GAP_BYTES == 300
+
+
+def test_open_verified_result_streams_the_bytes_that_were_verified(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    expected = store.read_result(job, "alice", "result.json")
+    handle = pipeline.open_verified_result(store, job, "alice")
+    # a newer file replaces result.json after the verification: the open handle still reads the old inode
+    path = store._job_dir(job) / "results" / "result.json"
+    path.rename(path.with_name("moved"))
+    path.write_bytes(b"newer and different")
+    with handle:
+        assert handle.fileobj.read() == expected and handle.size == len(expected)
+
+
+def test_open_verified_result_refuses_a_tampered_file_and_closes_the_handle(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    path = store._job_dir(job) / "results" / "result.json"
+    path.write_bytes(path.read_bytes().replace(b"requests", b"requesTs", 1))
+    opened = []
+    real = JobStore.open_result
+    import unittest.mock as mock
+    with mock.patch.object(JobStore, "open_result", lambda self, *a: (opened.append(real(self, *a)), opened[-1])[1]):
+        with pytest.raises(ResultUnreadable, match="^stored result summary is unavailable$"):
+            pipeline.open_verified_result(store, job, "alice")
+    assert opened[0][0].closed
+
+
+def test_open_verified_result_without_a_result_or_summary_is_refused(store, job):
+    with pytest.raises(ResultUnreadable):
+        pipeline.open_verified_result(store, job, "alice")

@@ -2,14 +2,14 @@ from jinja2 import Environment, PackageLoader, select_autoescape
 
 from fda_sbom.gaps import KIND_ORDER, Completeness, Gap
 from fda_sbom.inputs.sanitize import safe_identifier, safe_text
-from fda_sbom.model import Component, SbomDocument, SupportLevel
+from fda_sbom.model import MAX_VULNS_PER_COMPONENT, Component, SbomDocument, SupportLevel
 
 DRAFT_SENTENCE = "Draft prepared by software. The manufacturer reviews, owns, and submits this document."
 ABSENCE = "Absence of vulnerability entries for them does not mean none exist."
 PARTIAL_REASONS = {
     "vuln_lookup": "package identifier names a different version than the component",
     "vuln_ids_dropped": "some vulnerability identifiers were dropped as malformed",
-    "vulns_truncated": "more vulnerabilities were found than the 500 kept per component",
+    "vulns_truncated": f"more vulnerabilities were found than the {MAX_VULNS_PER_COMPONENT} kept per component",
 }
 PATCHED_NOTE = "(locally patched component: matching against upstream versions is unreliable)"
 NAME_WITHHELD = "(name withheld: contained credentials or unusable text)"
@@ -55,7 +55,7 @@ KIND_HELP: dict[str, tuple[str, str]] = {
     "vuln_ids_dropped": ("Some vulnerability identifiers were removed as malformed, so the list "
                          "may be incomplete.",
                          "Check the component against the vulnerability sources by hand."),
-    "vulns_truncated": ("The component has more known vulnerabilities than the 500 listed, so the list "
+    "vulns_truncated": (f"The component has more known vulnerabilities than the {MAX_VULNS_PER_COMPONENT} listed, so the list "
                         "is incomplete.",
                         "Check the component against the vulnerability sources by hand."),
     "patched_component": ("The component is patched locally, so matches against upstream "

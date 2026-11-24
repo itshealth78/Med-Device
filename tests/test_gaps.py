@@ -466,3 +466,13 @@ def test_5000_components_performance():
     gaps = analyze(d, [], [], today=TODAY)
     summarize(d, gaps)
     assert time.monotonic() - start < 5
+
+
+def test_the_vulnerability_cap_in_texts_comes_from_one_constant(monkeypatch):
+    from fda_sbom import gaps, report
+    from fda_sbom.enrich import enrich
+    from fda_sbom.model import MAX_VULNS_PER_COMPONENT
+    assert enrich.MAX_VULNS_PER_COMPONENT == MAX_VULNS_PER_COMPONENT == 500
+    n = str(MAX_VULNS_PER_COMPONENT)
+    assert n in gaps._MESSAGES["vulns_truncated"] and n in report.PARTIAL_REASONS["vulns_truncated"]
+    assert n in enrich._TRUNCATED

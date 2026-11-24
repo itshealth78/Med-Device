@@ -16,7 +16,7 @@ from fda_sbom.export._common import (
 )
 from fda_sbom.gaps import Gap, summarize
 from fda_sbom.inputs.sanitize import scrub
-from fda_sbom.model import Component, SbomDocument
+from fda_sbom.model import MAX_VULNS_PER_COMPONENT, Component, SbomDocument
 
 SPEC_VERSION = "1.6"
 MAX_VERSION = 1024
@@ -26,8 +26,9 @@ REDACTED_NOTE = ("contained credential-shaped text or exceeded the length limit;
 VULN_NOTE = ("Components listed as not covered were NOT assessed for known vulnerabilities; "
              "absence of vulnerability entries for them does not mean none exist.")
 VULN_PARTLY_NOTE = ("Components listed as partly covered were only partly assessed (the package "
-                    "identifier named a different version than the component, or some "
-                    "vulnerability identifiers were dropped as malformed).")
+                    "identifier named a different version than the component, some "
+                    "vulnerability identifiers were dropped as malformed, or more vulnerabilities "
+                    f"were found than the {MAX_VULNS_PER_COMPONENT} kept per component).")
 DRAFT_NOTICE = "drafting aid: the manufacturer reviews, owns, and submits this document"
 
 # Provenance source -> CycloneDX lifecycle phase (SBOM Generation Context).

@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from fda_sbom.model import Component, Confidence, Origin, Reason, SbomDocument, SupportLevel
+from fda_sbom.model import MAX_VULNS_PER_COMPONENT, Component, Confidence, Origin, Reason, SbomDocument, SupportLevel
 from fda_sbom.normalize import Conflict
 
 GapKind = Literal[
@@ -73,7 +73,7 @@ _MESSAGES: dict[str, str] = {
     "unknown_field": "An unrecognized unknown-value flag was set on this component.",
     "vuln_lookup_unavailable": "Component is NOT covered by the vulnerability assessment: "
                                "no matching lookup was performed for this component version.",
-    "vulns_truncated": "The component has more known vulnerabilities than the 500 kept; "
+    "vulns_truncated": f"The component has more known vulnerabilities than the {MAX_VULNS_PER_COMPONENT} kept; "
                        "the vulnerability list is incomplete.",
     "vuln_ids_dropped": "Some vulnerability identifiers were dropped as malformed; "
                         "the vulnerability list may be incomplete.",

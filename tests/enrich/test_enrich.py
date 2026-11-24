@@ -509,3 +509,42 @@ def test_a_malformed_body_is_not_an_outage():
     with pytest.raises(LookupFailed) as info:
         client_for(OsvClient, lambda request: httpx.Response(200, content=b"not json")).lookup(PURL, "2.0.0")
     assert type(info.value) is LookupFailed
+
+
+# ------------------------------------------------ known-exploited entries survive truncation
+
+def test_600_records_with_kev_entries_at_the_end_keep_all_of_them():
+    kev_ids = {f"CVE-2024-{i:05d}" for i in range(550, 600)}
+    [c] = run([comp()], FakeVuln(_records(600)), FakeKev(known=kev_ids))
+    assert len(c.vulnerabilities) == 500 and "vulns_truncated" in c.unknown_fields
+    assert {v.id for v in c.vulnerabilities if v.in_kev} == kev_ids
+    kept_plain = [v.id for v in c.vulnerabilities if not v.in_kev]
+    assert kept_plain == [f"CVE-2024-{i:05d}" for i in range(450)]  # feed order within the plain group
+
+
+def test_501_records_with_one_kev_at_the_end_drop_a_plain_one_instead():
+    [c] = run([comp()], FakeVuln(_records(501)), FakeKev(known={"CVE-2024-00500"}))
+    ids = [v.id for v in c.vulnerabilities]
+    assert len(ids) == 500 and "CVE-2024-00500" in ids and "CVE-2024-00499" not in ids
+    assert "vulns_truncated" in c.unknown_fields
+
+
+def test_exactly_500_records_with_kev_entries_have_no_flag_and_keep_feed_order_otherwise():
+    [c] = run([comp()], FakeVuln(_records(500)), FakeKev(known={"CVE-2024-00499"}))
+    assert len(c.vulnerabilities) == 500 and "vulns_truncated" not in c.unknown_fields
+
+
+def test_a_rerun_keeps_the_same_set_and_does_not_duplicate():
+    kev_ids = {f"CVE-2024-{i:05d}" for i in range(550, 600)}
+    vuln, kev = FakeVuln(_records(600)), FakeKev(known=kev_ids)
+    [first] = run([comp()], vuln, kev)
+    first.lookup_status["vuln"] = "failed"
+    [second] = run([first], vuln, kev)
+    assert sorted(v.id for v in second.vulnerabilities) == sorted(v.id for v in first.vulnerabilities)
+    assert len(second.vulnerabilities) == 500 and "vulns_truncated" in second.unknown_fields
+
+
+def test_the_same_id_twice_in_one_feed_is_one_entry_known_exploited_if_either_is():
+    records = [VulnRecord(id="CVE-2024-1", source="OSV"), VulnRecord(id="CVE-2024-1", source="OSV", aliases=["CVE-X-1"])]
+    [c] = run([comp()], FakeVuln(records), FakeKev(known={"CVE-X-1"}))
+    assert [(v.id, v.in_kev) for v in c.vulnerabilities] == [("CVE-2024-1", True)]

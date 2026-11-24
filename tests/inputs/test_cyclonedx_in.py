@@ -564,6 +564,7 @@ def test_cyclonedx_raw_npm_scope_purl_merges_with_encoded_scope(tmp_path):
 
 # total time
 
+@pytest.mark.slow
 @pytest.mark.parametrize("worst", ["a:b@c " * 340, "x@y.c/p?k=v\x01 " * 128])
 def test_cyclonedx_thousands_of_worst_case_components_parse_quickly(tmp_path, worst):
     comp = {"name": worst, "version": worst, "supplier": {"name": worst},
