@@ -64,7 +64,7 @@ def test_create_get_roundtrip(store, clock):
 
 def test_schema_is_versioned_wal_with_foreign_keys(store):
     conn = sqlite3.connect(store._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     conn.close()
 
@@ -1042,7 +1042,7 @@ def test_store_upgrades_a_version_1_database_and_keeps_its_jobs(tmp_path, clock)
     s.end_run(job_id, "alice", token)
     s.write_result(job_id, "alice", "result.json", b"x")
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 5
     conn.close()
 
 
@@ -1050,7 +1050,7 @@ def test_future_schema_version_is_still_refused(tmp_path):
     data = tmp_path / "future"
     data.mkdir(mode=0o700)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    conn.execute("PRAGMA user_version=5")
+    conn.execute("PRAGMA user_version=6")
     conn.close()
     with pytest.raises(JobError, match="^unsupported job store schema version$"):
         JobStore(data)
@@ -1071,3 +1071,33 @@ def test_list_jobs_honours_the_limit(store, clock):
         clock.t += timedelta(seconds=1)
         store.create_job("alice", f"Pump {n}", "1")
     assert [j.device_name for j in store.list_jobs("alice", limit=2)] == ["Pump 2", "Pump 1"]
+
+
+def test_store_upgrades_a_version_4_database_with_the_owner_index(tmp_path, clock):
+    s = JobStore(tmp_path / "d", now=clock)
+    s.create_job("alice", "Pump", "1")
+    conn = sqlite3.connect(s._root / "jobs.sqlite3")
+    conn.execute("DROP INDEX jobs_owner")
+    conn.execute("PRAGMA user_version=4")
+    conn.commit()
+    conn.close()
+    s = JobStore(tmp_path / "d", now=clock)
+    conn = sqlite3.connect(s._root / "jobs.sqlite3")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    plan = conn.execute("EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE owner_id = ? ORDER BY created DESC",
+                        ("alice",)).fetchall()
+    conn.close()
+    assert any("jobs_owner" in row[3] for row in plan)
+    assert [j.device_name for j in s.list_jobs("alice")] == ["Pump"]
+
+
+def test_owner_usage_counts_jobs_and_unpurged_upload_bytes(store):
+    a = store.create_job("alice", "A", "1")
+    store.create_job("alice", "B", "1")
+    other = store.create_job("bob", "C", "1")
+    store.add_upload(a, "alice", "m.txt", b"x" * 10, InputKind.manifest)
+    store.add_upload(other, "bob", "m.txt", b"y" * 99, InputKind.manifest)
+    assert store.owner_usage("alice") == (2, 10)
+    assert store.owner_usage("nobody") == (0, 0)
+    store.delete_job(a, "alice")
+    assert store.owner_usage("alice") == (1, 0)

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,7 @@ from .sessions import FormTokens, SessionStore, load_secret_key
 from .users import UserStore
 
 HERE = Path(__file__).parent
+log = logging.getLogger("fda_sbom.web")
 
 
 def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory: Callable | None = None,
@@ -27,6 +29,8 @@ def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory
     Deploy with `uvicorn --no-server-header --no-access-log` (the app logs its own constant access
     line; uvicorn's would carry raw paths) behind TLS, one process (rate limits are in-process)."""
     config.validate()
+    if config.allow_registration:
+        log.warning("registration enabled without email verification")
     store = store or JobStore(config.data_dir, now=now, max_upload_bytes=config.max_upload_bytes)
     users = UserStore(config.data_dir, now=now)
     env = Environment(loader=FileSystemLoader(HERE / "templates"), undefined=StrictUndefined,

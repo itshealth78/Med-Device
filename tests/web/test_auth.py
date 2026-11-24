@@ -2,6 +2,8 @@ import hashlib
 import re
 import stat
 
+import pytest
+
 from fda_sbom.web.app import create_app
 from fda_sbom.web.config import WebConfig
 from web_helpers import add_user, sql, PASSWORD, SESSION, login, new_client, new_job, page_csrf, register, signed_in
@@ -147,23 +149,40 @@ def test_only_the_sha256_of_the_token_is_stored(app):
     assert stored == hashlib.sha256(token.encode()).hexdigest()
 
 
+def _cookie_attrs(response, name):
+    """The attributes of one Set-Cookie header, found by cookie name (never a joined string)."""
+    (line,) = [c for c in response.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
+    parts = [p.strip() for p in line.split(";")]
+    return parts[0], {p.split("=")[0].lower(): (p.partition("=")[2] or True) for p in parts[1:]}
+
+
 def test_session_cookie_attributes(app):
     add_user(app, EMAIL)
-    client = new_client(app)
-    cookie = login(client, EMAIL).headers["set-cookie"]
-    assert cookie.startswith(f"{SESSION}=")
-    assert "HttpOnly" in cookie and "Secure" in cookie and "Path=/" in cookie
-    assert "SameSite=lax" in cookie or "SameSite=Lax" in cookie
-    assert "Domain" not in cookie
+    r = login(new_client(app), EMAIL)
+    head, attrs = _cookie_attrs(r, SESSION)
+    assert head.startswith(f"{SESSION}=") and len(head) > 40
+    assert attrs["httponly"] is True and attrs["secure"] is True
+    assert attrs["samesite"].lower() == "lax" and attrs["path"] == "/"
+    assert "domain" not in attrs
+    assert attrs["max-age"] == str(12 * 3600)
+
+
+def test_pre_session_csrf_cookie_attributes(app):
+    r = new_client(app).get("/login")
+    head, attrs = _cookie_attrs(r, "__Host-fda_csrf")
+    assert attrs["httponly"] is True and attrs["secure"] is True
+    assert attrs["samesite"].lower() == "lax" and attrs["path"] == "/" and "domain" not in attrs
+    assert attrs["max-age"] == "3600"
 
 
 def test_dev_mode_uses_the_unprefixed_insecure_cookie(tmp_path, clock):
     app = create_app(WebConfig(data_dir=tmp_path / "d", secure_cookies=False), now=clock)
     add_user(app, EMAIL)
-    client = new_client(app, base_url="http://testserver")
-    cookie = login(client, EMAIL).headers["set-cookie"]
-    assert cookie.startswith("fda_session=")
-    assert "Secure" not in cookie and "HttpOnly" in cookie
+    r = login(new_client(app, base_url="http://testserver"), EMAIL)
+    head, attrs = _cookie_attrs(r, "fda_session")
+    assert head.startswith("fda_session=")
+    assert "secure" not in attrs and attrs["httponly"] is True and attrs["path"] == "/"
+    assert attrs["samesite"].lower() == "lax" and "domain" not in attrs
 
 
 def test_eleventh_session_evicts_the_oldest(app, clock):
@@ -204,3 +223,32 @@ def test_user_id_not_email_owns_jobs(app):
     ((uid,),) = sql(app, "SELECT id FROM users")
     assert app.state.deps.store.get_job(job, uid).owner_id == uid
     assert re.fullmatch(r"[0-9a-f]{32}", uid)
+
+
+@pytest.mark.parametrize("email", [
+    "stra\u00dfe@example.com",  # NFKC/casefold would turn this into strasse@
+    "\ufb03@example.com",  # ffi ligature
+    "\uff41lice@example.com",  # fullwidth a
+    "alice@exa\u00e4mple.com",  # raw IDN domain: punycode only
+    "alice@example.com\u200b",
+    "alice@@example.com",
+    "alice smith@example.com",
+])
+def test_emails_that_normalization_would_change_are_rejected(client, app, email):
+    r = register(client, email)
+    assert r.status_code == 400 and "valid email address" in r.text
+    assert sql(app, "SELECT COUNT(*) FROM users")[0][0] == 0
+
+
+def test_punycode_domains_and_case_are_accepted_and_folded(client, app):
+    assert register(client, "Alice.Smith@Xn--Bcher-kva.Example").status_code == 200
+    assert sql(app, "SELECT email_normalized FROM users") == [("alice.smith@xn--bcher-kva.example",)]
+
+
+def test_logout_logs_the_user_id_only(app, caplog):
+    import logging
+    client = signed_in(app)
+    uid = sql(app, "SELECT id FROM users")[0][0]
+    with caplog.at_level(logging.INFO, logger="fda_sbom.web"):
+        client.post("/logout", data={"csrf": page_csrf(client, "/jobs")})
+    assert f"auth event=logout user={uid}" in [r.getMessage() for r in caplog.records]

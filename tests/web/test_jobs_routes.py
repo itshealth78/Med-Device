@@ -135,3 +135,53 @@ def test_store_errors_map_to_constant_responses(app, monkeypatch):
     monkeypatch.setattr(JobStore, "list_uploads", boom)
     r = client.get(f"/jobs/{job}")
     assert r.status_code == 500 and "customer-secret" not in r.text
+
+
+def test_registration_is_off_by_default_and_looks_like_an_unknown_route(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    app = create_app(WebConfig(data_dir=tmp_path / "d"), now=clock)
+    c = new_client(app)
+    unknown = c.get("/no-such-page")
+    for r in (c.get("/register"), c.post("/register", data={"email": "a@b.co"})):
+        assert (r.status_code, r.text) == (unknown.status_code, unknown.text)
+    assert "/register" not in c.get("/login").text
+
+
+def test_from_env_enables_registration_only_when_asked(tmp_path):
+    from fda_sbom.web.config import WebConfig
+    base = {"FDA_SBOM_DATA_DIR": str(tmp_path), "FDA_SBOM_TRUSTED_HOSTS": "example.org"}
+    assert WebConfig.from_env(base).allow_registration is False
+    assert WebConfig.from_env({**base, "FDA_ALLOW_REGISTRATION": "1"}).allow_registration is True
+    assert WebConfig.from_env({**base, "FDA_ALLOW_REGISTRATION": "yes"}).allow_registration is False
+
+
+def test_enabling_registration_logs_a_startup_warning(tmp_path, clock, caplog):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    create_app(WebConfig(data_dir=tmp_path / "d", allow_registration=True), now=clock)
+    assert "registration enabled without email verification" in caplog.text
+
+
+def test_job_quota_is_enforced_and_deleting_frees_it(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    app = create_app(WebConfig(data_dir=tmp_path / "d", max_jobs_per_user=2), now=clock)
+    client = signed_in(app)
+    first = new_job(client)
+    new_job(client)
+    token = page_csrf(client, "/jobs/new")
+    r = client.post("/jobs", data={"csrf": token, "device_name": "third", "build_version": "1"})
+    assert r.status_code == 409 and "Job limit reached." in r.text
+    client.post(f"/jobs/{first}/delete", data={"csrf": token})
+    r = client.post("/jobs", data={"csrf": token, "device_name": "third", "build_version": "1"})
+    assert r.status_code == 303
+
+
+def test_job_quota_is_per_user(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    app = create_app(WebConfig(data_dir=tmp_path / "d", max_jobs_per_user=1), now=clock)
+    alice, bob = signed_in(app), signed_in(app, "bob@example.com")
+    new_job(alice)
+    assert new_job(bob)

@@ -1,8 +1,9 @@
 """Accounts and the shared user database (users.sqlite3: users and sessions).
 
-Email choice (documented): addresses are NFKC-normalized and casefolded, then must be ASCII
-(dot-atom local part, LDH domain labels). Internationalized domains must be given as punycode
-(xn--...), which removes homograph tricks at the cost of rejecting raw Unicode addresses."""
+Email choice (documented): addresses must be ASCII before any folding (dot-atom local part, LDH
+domain labels), then are casefolded. Internationalized domains must be given as punycode
+(xn--...); raw Unicode is rejected rather than normalized, because NFKC would change the
+mailbox (strasse, ffi, fullwidth letters)."""
 import os
 import re
 import sqlite3
@@ -83,11 +84,13 @@ def normalize_email(raw: object) -> str | None:
     """The canonical address, or None when it is not acceptable."""
     if not isinstance(raw, str):
         return None
-    email = unicodedata.normalize("NFKC", raw).casefold().strip()
-    if not email or len(email) > MAX_EMAIL or email.count("@") != 1:
+    email = raw.strip()
+    # ASCII BEFORE folding: NFKC/casefold would otherwise rewrite the mailbox (strasse, ffi, fullwidth)
+    if not email or len(email) > MAX_EMAIL or email.count("@") != 1 or not email.isascii():
         return None
-    if any(unicodedata.category(c)[0] == "C" or c.isspace() or ord(c) > 126 for c in email):
+    if any(unicodedata.category(c)[0] == "C" or c.isspace() for c in email):
         return None
+    email = email.casefold()
     local, domain = email.split("@")
     if len(local) > 64 or not _LOCAL.fullmatch(local):
         return None
@@ -187,7 +190,7 @@ class UserStore:
         normalized = normalize_email(email)
         if normalized is None or password_problem(password, normalized):
             raise ValueError("invalid account details")
-        display = safe_text(unicodedata.normalize("NFKC", email).strip(), MAX_EMAIL) or normalized
+        display = safe_text(email.strip(), MAX_EMAIL) or normalized
         hashed = self._hash(password)
         user_id = uuid.uuid4().hex
         try:
@@ -218,6 +221,20 @@ class UserStore:
             conn.execute("UPDATE users SET disabled = ? WHERE id = ?", (int(disabled), user_id))
             if disabled:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def set_password(self, user_id: str, password: str) -> bool:
+        """Replace the password and invalidate every session of the user. False: no such user."""
+        user = self.get(user_id)
+        if user is None:
+            return False
+        local_check = password_problem(password, normalize_email(user.email) or "")
+        if local_check:
+            raise ValueError("invalid account details")
+        hashed = self._hash(password)
+        with self.conn(write=True) as conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hashed, user_id))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return True
 
     def authenticate(self, email: str, password: str) -> User | None:
         """The user, or None for any failure (unknown, wrong password, disabled). A hash is

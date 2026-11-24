@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from jinja2 import Environment
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .config import WebConfig
@@ -41,6 +41,8 @@ ERRORS = {
     "not_found": (404, "Not found", "The page you asked for does not exist."),
     "method_not_allowed": (405, "Method not allowed", "This request method is not allowed here."),
     "job_finalized": (409, "Job finalized", "This job is finalized."),
+    "job_limit": (409, "Job limit reached", "Job limit reached."),
+    "storage_limit": (413, "Storage limit reached", "Storage limit reached."),
     "job_busy": (409, "Job busy", "This job is busy. Try again shortly."),
     "timeout": (408, "Request timeout", "The request took too long."),
     "too_large": (413, "Too large", "The request is too large."),
@@ -201,6 +203,8 @@ class SecurityMiddleware:
 
         try:
             await self.app(scope, counted_receive, send_wrapper)
+        except ClientDisconnect:  # the client went away mid-body: nothing to answer, not an error
+            state["status"] = 499
         except Exception as exc:
             ref = secrets.token_hex(6)
             log.error("unhandled error ref=%s type=%s", ref, type(exc).__name__)

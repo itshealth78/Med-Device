@@ -46,7 +46,7 @@ RESULT_UNREADABLE = "stored result is unreadable"
 REVIEW_TOO_LARGE = "review data too large"
 REVIEW_UNREADABLE = "review data unreadable"
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_RESULT_BYTES = 160 * 1024 * 1024
 OVERLAY_BLOB = "review.json"  # the customer's review decisions, beside (never inside) result.json
 MAX_OVERLAY_BYTES = 5 * 1024 * 1024
@@ -95,6 +95,7 @@ _MIGRATIONS = {
         "ALTER TABLE jobs ADD COLUMN run_started TEXT"),
     2: ("ALTER TABLE jobs ADD COLUMN run_token TEXT",),
     3: ("ALTER TABLE jobs ADD COLUMN finalized_sha256 TEXT",),
+    4: ("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner_id, created)",),
 }
 
 
@@ -420,6 +421,18 @@ class JobStore:
             rows = conn.execute("SELECT * FROM jobs WHERE owner_id = ? ORDER BY created DESC, rowid DESC LIMIT ?",
                                 (owner_id, max(1, int(limit)))).fetchall()
         return [_job(r) for r in rows]
+
+    @_guarded
+    def owner_usage(self, owner_id: str) -> tuple[int, int]:
+        """(job count, bytes of uploads still on disk) for an owner: the per-user quota inputs."""
+        if not isinstance(owner_id, str):
+            return 0, 0
+        with self._conn() as conn:
+            jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE owner_id = ?", (owner_id,)).fetchone()[0]
+            size = conn.execute(
+                "SELECT COALESCE(SUM(u.size), 0) FROM uploads u JOIN jobs j ON j.id = u.job_id"
+                " WHERE j.owner_id = ? AND u.purged = 0", (owner_id,)).fetchone()[0]
+        return jobs, size
 
     @_guarded
     def set_keep_source(self, job_id: str, owner_id: str, keep: bool) -> None:

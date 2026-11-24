@@ -1,0 +1,110 @@
+import io
+import os
+import subprocess
+import sys
+
+import pytest
+
+from fda_sbom.web import admin, serve
+from fda_sbom.web.users import UserStore
+from web_helpers import PASSWORD, Clock, login, new_client
+
+EMAIL = "alice@example.com"
+
+
+@pytest.fixture
+def users(tmp_path):
+    return UserStore(tmp_path / "d", now=Clock())
+
+
+def _run(users, command, email=EMAIL, password=PASSWORD):
+    return admin.run(users, command, email, lambda: password)
+
+
+def test_create_user_prints_only_the_id_and_the_account_can_authenticate(users):
+    code, line = _run(users, "create-user")
+    assert code == 0 and line == users.id_for(EMAIL) and len(line) == 32
+    assert users.authenticate(EMAIL, PASSWORD).id == line
+
+
+def test_create_user_rules_match_registration(users):
+    assert _run(users, "create-user", "not-an-email") == (2, admin.MESSAGES["email"])
+    assert _run(users, "create-user", password="short") == (2, admin.MESSAGES["password"])
+    assert _run(users, "create-user", password="Password1234") == (2, admin.MESSAGES["password"])
+    assert _run(users, "create-user")[0] == 0
+    assert _run(users, "create-user") == (1, admin.MESSAGES["exists"])
+
+
+def test_disable_user_blocks_login_and_sessions(users):
+    _, uid = _run(users, "create-user")
+    token = users_sessions(users).create(uid)
+    assert _run(users, "disable-user") == (0, "ok")
+    assert users.authenticate(EMAIL, PASSWORD) is None
+    assert users_sessions(users).lookup(token) is None
+    assert _run(users, "disable-user", "nobody@example.com") == (1, admin.MESSAGES["missing"])
+
+
+def users_sessions(users):
+    from datetime import timedelta
+    from fda_sbom.web.sessions import SessionStore
+    return SessionStore(users, idle=timedelta(hours=1), absolute=timedelta(hours=12))
+
+
+def test_reset_password_changes_it_and_drops_every_session(users):
+    _, uid = _run(users, "create-user")
+    sessions = users_sessions(users)
+    tokens = [sessions.create(uid), sessions.create(uid)]
+    assert _run(users, "reset-password", password="a brand new passphrase") == (0, "ok")
+    assert users.authenticate(EMAIL, PASSWORD) is None
+    assert users.authenticate(EMAIL, "a brand new passphrase").id == uid
+    assert [sessions.lookup(t) for t in tokens] == [None, None]
+    assert _run(users, "reset-password", "nobody@example.com") == (1, admin.MESSAGES["missing"])
+    assert _run(users, "reset-password", password="short") == (2, admin.MESSAGES["password"])
+
+
+def test_an_admin_created_account_logs_in_through_the_web_app(tmp_path, clock):
+    from fda_sbom.web.app import create_app
+    from fda_sbom.web.config import WebConfig
+    app = create_app(WebConfig(data_dir=tmp_path / "d"), now=clock)  # registration off
+    admin.run(app.state.deps.users, "create-user", EMAIL, lambda: PASSWORD)
+    assert login(new_client(app), EMAIL).status_code == 303
+
+
+def test_cli_reads_the_password_from_stdin_never_argv(tmp_path):
+    env = {**os.environ, "FDA_SBOM_DATA_DIR": str(tmp_path / "d")}
+    done = subprocess.run([sys.executable, "-m", "fda_sbom.web.admin", "create-user", EMAIL],
+                          input=PASSWORD + "\n", capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 0, done.stderr
+    uid = done.stdout.strip()
+    assert len(uid) == 32 and PASSWORD not in done.stdout + done.stderr
+    assert UserStore(tmp_path / "d", now=Clock()).authenticate(EMAIL, PASSWORD).id == uid
+    again = subprocess.run([sys.executable, "-m", "fda_sbom.web.admin", "create-user", EMAIL],
+                           input=PASSWORD + "\n", capture_output=True, text=True, env=env, timeout=60)
+    assert again.returncode == 1 and again.stderr.strip() == admin.MESSAGES["exists"]
+
+
+def test_main_without_configuration_prints_a_constant_message(capsys):
+    assert admin.main(["create-user", EMAIL], stdin=io.StringIO("x\n"), environ={}) == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["config"]
+
+
+def test_main_usage(capsys):
+    assert admin.main(["create-user"], environ={}) == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["usage"]
+
+
+def test_serve_starts_uvicorn_single_process_without_server_header_or_access_log(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(serve.uvicorn, "run", lambda app, **kw: calls.append(kw))
+    env = {"FDA_SBOM_DATA_DIR": str(tmp_path / "d"), "FDA_SBOM_TRUSTED_HOSTS": "example.org", "FDA_SBOM_PORT": "9000"}
+    assert serve.main(env) == 0
+    (kw,) = calls
+    assert kw["server_header"] is False and kw["access_log"] is False and kw["workers"] == 1
+    assert kw["proxy_headers"] is False and kw["timeout_keep_alive"] == 5 and kw["port"] == 9000
+    assert kw["host"] == "127.0.0.1" and kw["limit_concurrency"]
+
+
+def test_serve_refuses_to_start_without_trusted_hosts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(serve.uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
+    assert serve.main({"FDA_SBOM_DATA_DIR": str(tmp_path / "d")}) == 2
+    assert capsys.readouterr().err.strip() == "invalid web configuration"

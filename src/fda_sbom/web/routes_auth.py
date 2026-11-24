@@ -88,14 +88,14 @@ async def login(request: Request):
     email, password = fields.get("email", ""), fields.get("password", "")
     ip = peer_ip(request)
     pair = f"{ip}|{_email_hash(email)}"
-    _blocked(deps.limiter.login_pair.retry_after(pair), deps.limiter.login_ip.retry_after(ip))
+    # reserve both tokens atomically BEFORE the slow password check: concurrent attempts cannot all pass
+    _blocked(deps.limiter.reserve((deps.limiter.login_pair, pair), (deps.limiter.login_ip, ip)))
     user = await run_in_threadpool(deps.users.authenticate, email, password)
-    if user is None:
-        deps.limiter.login_pair.consume(pair)
-        deps.limiter.login_ip.consume(ip)
+    if user is None:  # the reservation stands: a failure costs one token from each
         log.info("auth event=login_failed email_hash=%s", _email_hash(email))
         return _form_page(request, "login.html.j2", status=401, error=LOGIN_FAILED)
-    deps.limiter.login_pair.reset(pair)
+    deps.limiter.login_pair.reset(pair)  # success refunds the pair and the IP token
+    deps.limiter.login_ip.refund(ip)
     await run_in_threadpool(deps.sessions.delete, request.cookies.get(deps.session_cookie))  # rotate
     token = await run_in_threadpool(deps.sessions.create, user.id)
     log.info("auth event=login_ok user=%s", user.id)
@@ -109,9 +109,9 @@ async def login(request: Request):
 @router.post("/logout")
 async def logout(request: Request):
     deps = deps_of(request)
-    await guarded_form(request)
+    auth, _ = await guarded_form(request)
     await run_in_threadpool(deps.sessions.delete, request.cookies.get(deps.session_cookie))
-    log.info("auth event=logout")
+    log.info("auth event=logout user=%s", auth.user_id)
     response = RedirectResponse("/login", status_code=303)
     _clear_cookie(response, deps.session_cookie, request)
     return response
@@ -137,9 +137,7 @@ async def register(request: Request):
     _presession_form(request, fields)
     email, password = fields.get("email", ""), fields.get("password", "")
     ip, email_key = peer_ip(request), _email_hash(email)
-    _blocked(deps.limiter.register_ip.retry_after(ip), deps.limiter.register_email.retry_after(email_key))
-    deps.limiter.register_ip.consume(ip)
-    deps.limiter.register_email.consume(email_key)
+    _blocked(deps.limiter.reserve((deps.limiter.register_ip, ip), (deps.limiter.register_email, email_key)))
     normalized = normalize_email(email)
     problem = "email" if normalized is None else password_problem(password, normalized)
     if problem:

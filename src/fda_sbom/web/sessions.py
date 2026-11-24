@@ -16,6 +16,7 @@ from .users import UserStore
 MAX_SESSIONS = 10
 TOKEN_MAX = 64  # token_urlsafe(32) is 43 characters
 KEY_BYTES = 32
+TOUCH_S = 60
 PRESESSION_TTL_S = 3600
 KEY_ERROR = "secret key unavailable"
 
@@ -67,17 +68,20 @@ class SessionStore:
             return None
         digest = hash_token(token)
         now = self._users.epoch()
-        with self._users.conn(write=True) as conn:
+        with self._users.conn() as conn:  # a plain read: no write lock on the common path
             row = conn.execute(
-                "SELECT s.user_id, s.csrf_secret, s.expires_idle, s.expires_abs, u.disabled FROM sessions s"
-                " JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", (digest,)).fetchone()
-            if row is None:
-                return None
-            if now >= row["expires_idle"] or now >= row["expires_abs"] or row["disabled"]:
+                "SELECT s.user_id, s.csrf_secret, s.last_seen, s.expires_idle, s.expires_abs, u.disabled"
+                " FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", (digest,)).fetchone()
+        if row is None:
+            return None
+        if now >= row["expires_idle"] or now >= row["expires_abs"] or row["disabled"]:
+            with self._users.conn(write=True) as conn:
                 conn.execute("DELETE FROM sessions WHERE token_hash = ?", (digest,))
-                return None
-            conn.execute("UPDATE sessions SET last_seen = ?, expires_idle = ? WHERE token_hash = ?",
-                         (now, min(now + self._idle, row["expires_abs"]), digest))
+            return None
+        if now - row["last_seen"] > TOUCH_S:  # slide the idle window at most once a minute
+            with self._users.conn(write=True) as conn:
+                conn.execute("UPDATE sessions SET last_seen = ?, expires_idle = ? WHERE token_hash = ?",
+                             (now, min(now + self._idle, row["expires_abs"]), digest))
         return Session(row["user_id"], digest, self._csrf(row["csrf_secret"], digest))
 
     def delete(self, token: str | None) -> None:
@@ -110,7 +114,8 @@ class FormTokens:
             return False
         body, _, mac = cookie.rpartition(".")
         _nonce, _, stamp = body.partition(".")
-        if not hmac.compare_digest(mac, self._mac("cookie", body)) or not stamp.isdigit():
+        if (not hmac.compare_digest(mac.encode(), self._mac("cookie", body).encode())
+                or not (stamp.isascii() and stamp.isdigit())):
             return False
         return 0 <= int(self._now().timestamp()) - int(stamp) < PRESESSION_TTL_S
 
@@ -119,7 +124,7 @@ class FormTokens:
 
     def check(self, cookie: str | None, submitted: str | None) -> bool:
         return (self.valid(cookie) and isinstance(submitted, str)
-                and hmac.compare_digest(submitted, self.field(cookie)))
+                and hmac.compare_digest(submitted.encode(), self.field(cookie).encode()))
 
 
 def load_secret_key(data_dir: Path) -> bytes:

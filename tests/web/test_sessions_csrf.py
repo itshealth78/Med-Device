@@ -141,3 +141,79 @@ def test_secret_key_is_created_once_and_reused(tmp_path, clock):
     first = (cfg.data_dir / "secret.key").read_bytes()
     create_app(cfg, now=clock)
     assert (cfg.data_dir / "secret.key").read_bytes() == first and len(first) == 32
+
+
+def _raw(app, method, path, headers, body=b""):
+    """Raw ASGI request, so cookie bytes that no HTTP client library would send can be used."""
+    import asyncio
+    out = {}
+    sent = []
+
+    async def receive():
+        if sent:
+            return {"type": "http.disconnect"}
+        sent.append(1)
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            out["status"] = message["status"]
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+             "path": path, "raw_path": path.encode(), "query_string": b"", "scheme": "https",
+             "headers": [(b"host", b"testserver"), *headers], "client": ("peer", 1),
+             "server": ("testserver", 443), "root_path": ""}
+    asyncio.run(app(scope, receive, send))
+    return out["status"]
+
+
+@pytest.mark.parametrize("path", ["/login", "/register"])
+def test_non_ascii_pre_session_values_are_refused_never_a_500(app, path):
+    form = (b"content-type", b"application/x-www-form-urlencoded")
+    token = page_csrf(new_client(app), path)
+    for cookie in (b"\xe9.1.\xe9", b"abc.\xb2.def", b"x" * 500):
+        header = (b"cookie", b"__Host-fda_csrf=" + cookie)
+        assert _raw(app, "GET", path, [header]) == 200  # an unusable cookie is simply replaced
+        body = b"csrf=" + token.encode() + b"&email=a%40example.com&password=x"
+        assert _raw(app, "POST", path, [header, form], body) == 403
+    client = new_client(app)
+    page_csrf(client, path)
+    for field in ("%C3%A9" * 10, "%D9%A1" * 64, token + "%C3%A9"):
+        r = client.post(path, content=f"csrf={field}&email=a%40example.com&password=x".encode(),
+                        headers={"content-type": "application/x-www-form-urlencoded"})
+        assert r.status_code == 403
+
+
+def test_last_seen_is_written_at_most_once_a_minute(app, clock):
+    client = signed_in(app)
+    seen = lambda: sql(app, "SELECT last_seen FROM sessions")[0][0]  # noqa: E731
+    start = seen()
+    clock.advance(seconds=30)
+    client.get("/jobs")
+    assert seen() == start
+    clock.advance(seconds=31)
+    client.get("/jobs")
+    assert seen() == start + 61
+
+
+def test_a_session_lookup_does_not_wait_for_the_database_write_lock(app):
+    import threading
+    import time
+    client = signed_in(app)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with app.state.deps.users.conn(write=True):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    started = time.monotonic()
+    try:
+        assert client.get("/jobs/new").status_code == 200  # read-only: the lock is not needed
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+        t.join()

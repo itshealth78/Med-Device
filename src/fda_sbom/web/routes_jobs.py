@@ -19,6 +19,7 @@ OFFERED_KINDS = (InputKind.manifest, InputKind.existing_sbom, InputKind.containe
 MAX_NAME = 200
 MAX_FIELD_BYTES = 1024  # kind and csrf values
 MAX_PARTS = 4
+MAX_PART_HEADERS = 8 * 1024  # all header bytes of one part
 POLL_S = 0.05
 TOO_BIG = {store_module.TOO_LARGE, store_module.JOB_FULL}
 
@@ -45,14 +46,14 @@ async def _call(fn, *args):
 
 @router.get("/jobs")
 async def jobs_list(request: Request):
-    auth = require_auth(request)
+    auth = await run_in_threadpool(require_auth, request)
     jobs = await _call(deps_of(request).store.list_jobs, auth.user_id)
     return render(request, "jobs.html.j2", auth=auth, jobs=jobs)
 
 
 @router.get("/jobs/new")
 async def job_new(request: Request):
-    return render(request, "job_new.html.j2", auth=require_auth(request), error=None)
+    return render(request, "job_new.html.j2", auth=await run_in_threadpool(require_auth, request), error=None)
 
 
 @router.post("/jobs")
@@ -63,13 +64,17 @@ async def job_create(request: Request):
     if not name or len(name) > MAX_NAME or len(version) > MAX_NAME:
         return render(request, "job_new.html.j2", status=400, auth=auth,
                       error="Enter a device name and a build version (200 characters at most each).")
-    job_id = await _call(deps_of(request).store.create_job, auth.user_id, name, version)
+    deps = deps_of(request)
+    jobs, _used = await _call(deps.store.owner_usage, auth.user_id)
+    if jobs >= deps.config.max_jobs_per_user:
+        raise WebError("job_limit")
+    job_id = await _call(deps.store.create_job, auth.user_id, name, version)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 
 @router.get("/jobs/{job_id}")
 async def job_detail(request: Request, job_id: str):
-    auth = require_auth(request)
+    auth = await run_in_threadpool(require_auth, request)
     store = deps_of(request).store
     job = await _call(store.get_job, job_id, auth.user_id)
     uploads = await _call(store.list_uploads, job_id, auth.user_id)
@@ -114,8 +119,11 @@ class UploadForm:
         self.files = 0
         self._parts = 0
         self._headers: dict[bytes, bytes] = {}
-        self._field = b""
-        self._value = b""
+        self._field = bytearray()
+        self._value = bytearray()
+        self._hbytes = 0
+        self.ended = False
+        self.file_done = False
         self._current: tuple[str, bool] | None = None  # (field name, is_file)
         self._text = bytearray()
 
@@ -124,18 +132,29 @@ class UploadForm:
         self._parts += 1
         if self._parts > MAX_PARTS:
             raise WebError("bad_upload")
-        self._headers, self._field, self._value, self._current = {}, b"", b"", None
+        self._headers, self._field, self._value, self._current = {}, bytearray(), bytearray(), None
+        self._hbytes = 0
         self._text = bytearray()
 
+    def _header_bytes(self, count: int) -> None:
+        self._hbytes += count
+        if self._hbytes > MAX_PART_HEADERS:
+            raise WebError("bad_upload")
+
     def on_header_field(self, data, start, end):
+        self._header_bytes(end - start)
         self._field += data[start:end]
 
     def on_header_value(self, data, start, end):
+        self._header_bytes(end - start)
         self._value += data[start:end]
 
     def on_header_end(self):
-        self._headers[self._field.lower()] = self._value
-        self._field = self._value = b""
+        self._headers[bytes(self._field).lower()] = bytes(self._value)
+        self._field, self._value = bytearray(), bytearray()
+
+    def on_end(self):
+        self.ended = True
 
     def on_headers_finished(self):
         disposition = self._headers.get(b"content-disposition")
@@ -172,7 +191,10 @@ class UploadForm:
                 raise WebError("bad_upload")
 
     def on_part_end(self):
-        if self._current is None or self._current[1]:
+        if self._current is None:
+            return
+        if self._current[1]:
+            self.file_done = True
             return
         value = self._text.decode("utf-8", "replace")
         if self._current[0] == "csrf":
@@ -197,7 +219,7 @@ class UploadForm:
         parser = MultipartParser(boundary, {
             name: getattr(self, name) for name in (
                 "on_part_begin", "on_header_field", "on_header_value", "on_header_end",
-                "on_headers_finished", "on_part_data", "on_part_end")})
+                "on_headers_finished", "on_part_data", "on_part_end", "on_end")})
         try:
             async for chunk in self.request.stream():
                 parser.write(chunk)
@@ -206,7 +228,8 @@ class UploadForm:
             raise WebError("bad_upload") from None
         if not self.token_ok:
             raise WebError("forbidden")
-        if not self.files or self.kind is None:
+        # a body cut short (lying length, proxy, client) must never be stored as a complete file
+        if not (self.ended and self.files and self.file_done) or self.kind is None:
             raise WebError("bad_upload")
 
 
@@ -232,6 +255,11 @@ async def upload(request: Request, job_id: str):
         raise WebError("forbidden")
     if header is None and not ctype.startswith("multipart/form-data"):
         raise WebError("forbidden")  # no way to carry a token
+    _jobs, used = await _call(deps.store.owner_usage, auth.user_id)
+    quota = deps.config.max_bytes_per_user
+    declared = request.headers.get("content-length", "")
+    if used >= quota or (declared.isdigit() and used + int(declared) > quota):
+        raise WebError("storage_limit")  # decided before any body is read
     gate = await _slot(request)
     try:
         form = UploadForm(request, auth, deps.config.max_upload_bytes, token_ok=header is not None)
@@ -240,6 +268,9 @@ async def upload(request: Request, job_id: str):
                 await form.read()
         except TimeoutError:
             raise WebError("timeout") from None
+        _jobs, used = await _call(deps.store.owner_usage, auth.user_id)
+        if used + len(form.data) > quota:
+            raise WebError("storage_limit")
         await _call(deps.store.add_upload, job_id, auth.user_id, form.filename, form.data, form.kind)
     finally:
         gate.release()

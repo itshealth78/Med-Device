@@ -775,7 +775,7 @@ def test_a_version_3_database_is_upgraded_and_keeps_its_finalized_jobs(tmp_path,
     rec = upgraded.get_job(job, "alice")
     assert (rec.status, rec.finalized_by, rec.finalized_sha256) == ("finalized", "alice", None)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 5
     conn.close()
 
 

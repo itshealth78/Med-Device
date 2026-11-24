@@ -12,7 +12,7 @@ def clock():
 
 @pytest.fixture
 def config(tmp_path):
-    return WebConfig(data_dir=tmp_path / "data")
+    return WebConfig(data_dir=tmp_path / "data", allow_registration=True)
 
 
 @pytest.fixture

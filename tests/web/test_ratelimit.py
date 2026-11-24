@@ -1,8 +1,11 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from fda_sbom.web.app import create_app
 from fda_sbom.web.config import WebConfig
-from fda_sbom.web.ratelimit import TokenBuckets, client_ip
+from fda_sbom.web.ratelimit import RateLimiter, TokenBuckets, client_ip
 from web_helpers import add_user, Clock, login, new_client, page_csrf, register
 
 EMAIL = "alice@example.com"
@@ -61,16 +64,101 @@ def test_fully_refilled_buckets_are_dropped():
     assert len(b) == 1
 
 
+def _scope_lines(peer, *lines):
+    return {"client": (peer, 1234), "headers": [(b"x-forwarded-for", v.encode()) for v in lines]}
+
+
+PROXIED = WebConfig(data_dir="x", behind_proxy=True, trusted_proxy_count=1)
+PROXIED2 = WebConfig(data_dir="x", behind_proxy=True, trusted_proxy_count=2)
+
+
 def test_client_ip_is_the_socket_peer_unless_behind_a_proxy():
     cfg = WebConfig(data_dir="x")
     assert client_ip(_scope("10.0.0.9", "6.6.6.6"), cfg) == "10.0.0.9"
-    proxied = WebConfig(data_dir="x", behind_proxy=True, trusted_proxy_count=1)
-    assert client_ip(_scope("10.0.0.9", "6.6.6.6, 1.2.3.4"), proxied) == "1.2.3.4"
-    assert client_ip(_scope("10.0.0.9", "9.9.9.9, 8.8.8.8, 1.2.3.4"), proxied) == "1.2.3.4"
-    two = WebConfig(data_dir="x", behind_proxy=True, trusted_proxy_count=2)
-    assert client_ip(_scope("10.0.0.9", "6.6.6.6, 1.2.3.4, 10.1.1.1"), two) == "1.2.3.4"
-    assert client_ip(_scope("10.0.0.9", "not-an-ip"), proxied) == "10.0.0.9"
-    assert client_ip(_scope("10.0.0.9"), proxied) == "10.0.0.9"
+    assert client_ip(_scope("10.0.0.9", "6.6.6.6, 1.2.3.4"), PROXIED) == "1.2.3.4"
+    assert client_ip(_scope("10.0.0.9", "9.9.9.9, 8.8.8.8, 1.2.3.4"), PROXIED) == "1.2.3.4"
+    assert client_ip(_scope("10.0.0.9", "6.6.6.6, 1.2.3.4, 10.1.1.1"), PROXIED2) == "1.2.3.4"
+
+
+def test_multiple_forwarded_for_lines_are_joined_in_order():
+    assert client_ip(_scope_lines("10.0.0.9", "6.6.6.6", "1.2.3.4"), PROXIED) == "1.2.3.4"
+    assert client_ip(_scope_lines("10.0.0.9", "6.6.6.6, 1.2.3.4", "10.1.1.1"), PROXIED2) == "1.2.3.4"
+    assert client_ip(_scope_lines("10.0.0.9", "7.7.7.7", "6.6.6.6", "1.2.3.4"), PROXIED) == "1.2.3.4"
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("1.2.3.4:5678", "1.2.3.4"),
+    ("  1.2.3.4  ", "1.2.3.4"),
+    ("[2001:db8::1]:443", "2001:db8::1"),
+    ("[2001:DB8::1]", "2001:db8::1"),
+    ("2001:db8::1", "2001:db8::1"),
+])
+def test_forwarded_for_entry_forms_are_normalized(value, expected):
+    assert client_ip(_scope("10.0.0.9", f"6.6.6.6, {value}"), PROXIED) == expected
+
+
+def test_forwarded_for_with_a_thousand_entries_uses_the_rightmost_trusted_one():
+    header = ",".join(f"6.6.{n // 256}.{n % 256}" for n in range(1000)) + ",1.2.3.4"
+    assert client_ip(_scope("10.0.0.9", header), PROXIED) == "1.2.3.4"
+
+
+@pytest.mark.parametrize("scope", [
+    _scope("10.0.0.9"),  # header absent
+    _scope("10.0.0.9", "not-an-ip"),
+    _scope("10.0.0.9", "1.2.3.4,"),  # empty entry where the proxy's must be
+    _scope("10.0.0.9", ""),
+])
+def test_missing_or_unparseable_forwarded_for_gets_a_private_one_off_key(scope):
+    a, b = client_ip(scope, PROXIED), client_ip(scope, PROXIED)
+    assert a.startswith("unknown:") and b.startswith("unknown:") and a != b != "10.0.0.9"
+
+
+def test_too_few_entries_for_the_proxy_count_is_a_one_off_key():
+    assert client_ip(_scope("10.0.0.9", "1.2.3.4"), PROXIED2).startswith("unknown:")
+
+
+def test_reserve_takes_every_token_or_none():
+    clock = Clock()
+    cfg = WebConfig(data_dir="x", login_pair_failures=5, login_ip_failures=1)
+    limiter = RateLimiter(cfg, clock)
+    assert limiter.reserve((limiter.login_pair, "p1"), (limiter.login_ip, "ip")) is None
+    wait = limiter.reserve((limiter.login_pair, "p2"), (limiter.login_ip, "ip"))
+    assert wait is not None and wait > 0
+    for _ in range(5):  # p2's pair bucket was left untouched by the refused reservation
+        assert limiter.login_pair.retry_after("p2") is None
+        limiter.login_pair.consume("p2")
+    assert limiter.login_pair.retry_after("p2") is not None
+
+
+def test_concurrent_wrong_logins_cannot_all_pass_the_check(app, monkeypatch):
+    from fda_sbom.web.users import UserStore
+    add_user(app, EMAIL)
+    verifications = []
+    real = UserStore.authenticate
+    monkeypatch.setattr(UserStore, "authenticate", lambda self, e, p: verifications.append(e) or real(self, e, p))
+    clients = [new_client(app) for _ in range(20)]
+    tokens = [page_csrf(c, "/login") for c in clients]
+    barrier = threading.Barrier(len(clients))
+
+    def attempt(i):
+        barrier.wait()
+        return clients[i].post("/login", data={"csrf": tokens[i], "email": EMAIL, "password": "wrong password!"})
+
+    with ThreadPoolExecutor(len(clients)) as pool:
+        results = list(pool.map(attempt, range(len(clients))))
+    codes = sorted(r.status_code for r in results)
+    assert codes == [401] * 5 + [429] * 15
+    assert len(verifications) == 5
+    assert all(int(r.headers["retry-after"]) > 0 for r in results if r.status_code == 429)
+
+
+def test_a_successful_login_gives_the_ip_token_back(tmp_path, clock):
+    app = create_app(WebConfig(data_dir=tmp_path / "d", login_ip_failures=2), now=clock)
+    add_user(app, EMAIL)
+    client = new_client(app)
+    for _ in range(3):  # each success is refunded, so the IP allowance is never used up
+        assert login(client, EMAIL).status_code == 303
+    assert _fail(client).status_code == 401
 
 
 def test_five_failed_logins_block_the_sixth_attempt(app, client):
@@ -116,17 +204,19 @@ def test_registration_attempts_are_limited_per_ip(app, client):
     assert codes == [200] * 5 + [429]
 
 
-def test_spoofed_forwarded_for_cannot_bypass_the_limit_by_default(app, client):
-    codes = [_fail(client, headers={"X-Forwarded-For": f"1.1.1.{n}"}).status_code for n in range(6)]
-    assert codes == [401] * 5 + [429]
+def test_spoofed_forwarded_for_cannot_bypass_the_limit_by_default(tight):
+    client = new_client(tight)
+    codes = [_fail(client, headers={"X-Forwarded-For": f"1.1.1.{n}"}).status_code for n in range(3)]
+    assert codes == [401, 401, 429]
 
 
 def test_behind_a_proxy_the_proxy_appended_address_keys_the_limit(tmp_path, clock):
-    app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True, trusted_proxy_count=1),
+    app = create_app(WebConfig(data_dir=tmp_path / "d", behind_proxy=True, trusted_proxy_count=1,
+                                login_pair_failures=2),
                      now=clock)
     client = new_client(app)
     same = [_fail(client, headers={"X-Forwarded-For": f"9.9.9.{n}, 1.2.3.4"}).status_code
-            for n in range(6)]
-    assert same == [401] * 5 + [429]  # the spoofed left part is ignored
+            for n in range(3)]
+    assert same == [401, 401, 429]  # the spoofed left part is ignored
     other = _fail(client, headers={"X-Forwarded-For": "9.9.9.9, 5.6.7.8"})
     assert other.status_code == 401  # a different real client has its own bucket

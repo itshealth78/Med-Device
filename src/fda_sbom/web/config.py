@@ -27,7 +27,9 @@ class WebConfig:
     concurrent_uploads: int = 2
     upload_wait_seconds: float = 10.0  # a request waits this long for a slot, then gets 503
     upload_timeout_seconds: float = 900.0  # a slot is never held longer than this (slow-body attack)
-    allow_registration: bool = True
+    allow_registration: bool = False  # open registration has no email verification: opt in only
+    max_jobs_per_user: int = 100
+    max_bytes_per_user: int = 5 * 1024 * MIB  # unpurged upload bytes across a user's jobs
     trusted_hosts: tuple[str, ...] = DEFAULT_HOSTS
     behind_proxy: bool = False  # False: X-Forwarded-* is ignored and the client is the socket peer
     trusted_proxy_count: int = 1  # proxies appending to X-Forwarded-For when behind_proxy
@@ -58,7 +60,7 @@ class WebConfig:
             return cls(
                 data_dir=Path(data_dir),
                 secure_cookies=env.get("FDA_SBOM_INSECURE_COOKIES") != "1",
-                allow_registration=env.get("FDA_SBOM_ALLOW_REGISTRATION", "1") != "0",
+                allow_registration=env.get("FDA_ALLOW_REGISTRATION") == "1",
                 trusted_hosts=hosts,
                 behind_proxy=env.get("FDA_SBOM_BEHIND_PROXY") == "1",
                 trusted_proxy_count=int(env.get("FDA_SBOM_TRUSTED_PROXY_COUNT", "1")),
@@ -75,5 +77,6 @@ class WebConfig:
         if self.behind_proxy and self.trusted_proxy_count < 1:
             raise ConfigError(BAD_CONFIG)
         if min(self.max_upload_bytes, self.max_request_bytes, self.concurrent_uploads,
-               self.session_idle_minutes, self.session_absolute_hours) < 1:
+               self.session_idle_minutes, self.session_absolute_hours, self.max_jobs_per_user,
+               self.max_bytes_per_user) < 1:
             raise ConfigError(BAD_CONFIG)

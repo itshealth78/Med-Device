@@ -47,18 +47,23 @@ def test_file_over_the_cap_is_413(small_app):
     assert len(_uploads(small_app, job)) == 1
 
 
-def _drive(app, path, headers, chunks, delay=0.0):
+def _drive(app, path, headers, chunks, delay=0.0, disconnect=False):
     """Raw ASGI call; returns (status, bytes handed to the app before it stopped reading)."""
     delivered = 0
     status = None
     it = iter(chunks)
+    ended = False
 
     async def receive():
         nonlocal delivered
         await asyncio.sleep(delay)
+        nonlocal ended
         chunk = next(it, None)
         if chunk is None:
-            return {"type": "http.disconnect"}
+            if disconnect or ended:
+                return {"type": "http.disconnect"}
+            ended = True  # the body is over (the server saw the declared length)
+            return {"type": "http.request", "body": b"", "more_body": False}
         delivered += len(chunk)
         return {"type": "http.request", "body": chunk, "more_body": True}
 
@@ -239,3 +244,170 @@ def test_slow_body_cannot_hold_an_upload_slot_forever(tmp_path, clock):
     status, _ = _drive(app, f"/jobs/{job}/uploads", headers, [head] + [b"x"] * 50, delay=0.1)
     assert status == 408
     assert app.state.deps.gate.try_acquire()
+
+
+# ------------------------------------------------------------ fix round 1
+
+def _body_parts(token, *, closing=True, file_content=b"hello", kind=b"manifest", token_first=True):
+    boundary = b"--XBOUNDARYX\r\n"
+    fields = [boundary + b'Content-Disposition: form-data; name="csrf"\r\n\r\n' + token.encode() + b"\r\n",
+              boundary + b'Content-Disposition: form-data; name="kind"\r\n\r\n' + kind + b"\r\n"]
+    file_part = (boundary + b'Content-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\n'
+                 + file_content + b"\r\n")
+    body = b"".join(fields[:1] + fields[1:] + [file_part] if token_first else [fields[1], file_part, fields[0]])
+    return body + (b"--XBOUNDARYX--\r\n" if closing else b"")
+
+
+def _post_raw(client, job, body, **headers):
+    return client.post(f"/jobs/{job}/uploads", content=body,
+                       headers={"content-type": "multipart/form-data; boundary=XBOUNDARYX", **headers})
+
+
+def test_a_normal_multipart_body_still_works(app):
+    client = signed_in(app)
+    job = new_job(client)
+    assert _post_raw(client, job, _body_parts(page_csrf(client, f"/jobs/{job}"))).status_code == 303
+    assert [u.size for u in _uploads(app, job)] == [5]
+
+
+@pytest.mark.parametrize("cut", [
+    "no_closing_boundary", "mid_file_part", "mid_file_header", "mid_boundary"])
+def test_truncated_bodies_are_never_stored_as_complete_files(app, cut):
+    client = signed_in(app)
+    job = new_job(client)
+    full = _body_parts(page_csrf(client, f"/jobs/{job}"), file_content=b"A" * 1000)
+    body = {"no_closing_boundary": full.rsplit(b"--XBOUNDARYX--", 1)[0] if full.endswith(b"--XBOUNDARYX--\r\n")
+            else full,
+            "mid_file_part": full[:full.index(b"AAAA") + 400],
+            "mid_file_header": full[:full.index(b"filename") + 5],
+            "mid_boundary": full[:-8]}[cut]
+    assert body != full
+    r = _post_raw(client, job, body)
+    assert r.status_code == 400 and "rejected" in r.text
+    assert _uploads(app, job) == []
+    assert not list((app.state.deps.store._root / job / "uploads").iterdir())
+
+
+def test_body_shorter_than_its_content_length_is_not_stored(app):
+    client = signed_in(app)
+    job = new_job(client)
+    full = _body_parts(page_csrf(client, f"/jobs/{job}"), file_content=b"B" * 500)
+    headers = _session_headers(client, {"content-type": "multipart/form-data; boundary=XBOUNDARYX",
+                                        "content-length": str(len(full))})
+    status, _ = _drive(app, f"/jobs/{job}/uploads", headers, [full[:len(full) // 2]])  # the server stops at its length
+    assert status == 400 and _uploads(app, job) == []
+    status, _ = _drive(app, f"/jobs/{job}/uploads", headers, [full])
+    assert status == 303 and len(_uploads(app, job)) == 1
+
+
+def test_client_disconnect_mid_upload_is_quiet(app, caplog):
+    import logging
+    client = signed_in(app)
+    job = new_job(client)
+    full = _body_parts(page_csrf(client, f"/jobs/{job}"), file_content=b"C" * 500)
+    headers = _session_headers(client, {"content-type": "multipart/form-data; boundary=XBOUNDARYX"})
+    with caplog.at_level(logging.DEBUG, logger="fda_sbom.web"):
+        _drive(app, f"/jobs/{job}/uploads", headers, [full[:200]], disconnect=True)
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert "unhandled" not in caplog.text and _uploads(app, job) == []
+    assert app.state.deps.gate.try_acquire()
+
+
+def test_a_huge_part_header_is_aborted_early(app):
+    client = signed_in(app)
+    job = new_job(client)
+    start = (b"--XBOUNDARYX\r\nContent-Disposition: form-data; name=\"csrf\"\r\nX-Pad: ")
+    chunk = b"p" * 4096
+    headers = _session_headers(client, {"content-type": "multipart/form-data; boundary=XBOUNDARYX",
+                                        "x-csrf-token": page_csrf(client, f"/jobs/{job}")})
+    status, delivered = _drive(app, f"/jobs/{job}/uploads", headers, [start] + [chunk] * 256)  # 1 MiB header
+    assert status == 400
+    assert delivered <= 16 * 1024  # 8 KiB cap plus slack: memory stays bounded
+
+
+def test_wrong_token_inside_the_body_is_refused(app):
+    client = signed_in(app)
+    job = new_job(client)
+    r = _post_raw(client, job, _body_parts("0" * 64))
+    assert r.status_code == 403 and _uploads(app, job) == []
+
+
+def test_another_sessions_token_inside_the_body_is_refused(app):
+    client, other = signed_in(app), signed_in(app, "bob@example.com")
+    job = new_job(client)
+    r = _post_raw(client, job, _body_parts(page_csrf(other, "/jobs/new")))
+    assert r.status_code == 403 and _uploads(app, job) == []
+
+
+def test_missing_token_field_is_refused(app):
+    client = signed_in(app)
+    job = new_job(client)
+    body, headers = multipart([("kind", None, b"manifest"), ("file", "a.txt", b"data")])
+    assert client.post(f"/jobs/{job}/uploads", content=body, headers=headers).status_code == 403
+    assert _uploads(app, job) == []
+
+
+def test_token_after_the_file_part_is_refused_even_when_correct(app):
+    client = signed_in(app)
+    job = new_job(client)
+    body = _body_parts(page_csrf(client, f"/jobs/{job}"), token_first=False)
+    r = _post_raw(client, job, body)
+    assert r.status_code == 403 and _uploads(app, job) == []
+
+
+def test_token_header_is_accepted_for_uploads_and_a_wrong_one_is_not(app):
+    client = signed_in(app)
+    job = new_job(client)
+    body, headers = multipart([("kind", None, b"manifest"), ("file", "a.txt", b"data")])
+    good = page_csrf(client, "/jobs/new")
+    assert client.post(f"/jobs/{job}/uploads", content=body,
+                       headers={**headers, "x-csrf-token": "0" * 64}).status_code == 403
+    assert client.post(f"/jobs/{job}/uploads", content=body,
+                       headers={**headers, "x-csrf-token": good}).status_code == 303
+    assert len(_uploads(app, job)) == 1
+
+
+def _quota_app(tmp_path, clock, quota):
+    return create_app(WebConfig(data_dir=tmp_path / "d", max_bytes_per_user=quota), now=clock)
+
+
+def test_storage_quota_refuses_before_the_body_is_read_using_content_length(tmp_path, clock):
+    app = _quota_app(tmp_path, clock, 1000)
+    client = signed_in(app)
+    job = new_job(client)
+    headers = _session_headers(client, {"content-type": "multipart/form-data; boundary=XBOUNDARYX",
+                                        "content-length": "5000",
+                                        "x-csrf-token": page_csrf(client, f"/jobs/{job}")})
+    status, delivered = _drive(app, f"/jobs/{job}/uploads", headers, [b"x" * 100] * 5)
+    assert status == 413 and delivered == 0
+
+
+def test_storage_quota_is_checked_again_after_a_body_without_content_length(tmp_path, clock):
+    app = _quota_app(tmp_path, clock, 2000)
+    client = signed_in(app)
+    job = new_job(client)
+    assert upload(client, job, content=b"a" * 1000).status_code == 303
+    full = _body_parts(page_csrf(client, f"/jobs/{job}"), file_content=b"b" * 1200)
+    headers = _session_headers(client, {"content-type": "multipart/form-data; boundary=XBOUNDARYX"})
+    status, delivered = _drive(app, f"/jobs/{job}/uploads", headers, [full])  # chunked: no length to check
+    assert status == 413 and delivered == len(full)
+    assert [u.size for u in _uploads(app, job)] == [1000]
+
+
+def test_deleting_a_job_frees_storage_quota(tmp_path, clock):
+    app = _quota_app(tmp_path, clock, 2000)
+    client = signed_in(app)
+    job = new_job(client)
+    assert upload(client, job, content=b"a" * 1000).status_code == 303
+    r = upload(client, job, content=b"b" * 1000)
+    assert r.status_code == 413 and "Storage limit reached." in r.text
+    client.post(f"/jobs/{job}/delete", data={"csrf": page_csrf(client, "/jobs/new")})
+    assert upload(client, new_job(client), content=b"c" * 1000).status_code == 303
+
+
+def test_storage_quota_is_per_user(tmp_path, clock):
+    app = _quota_app(tmp_path, clock, 2000)
+    alice, bob = signed_in(app), signed_in(app, "bob@example.com")
+    ja, jb = new_job(alice), new_job(bob)
+    assert upload(alice, ja, content=b"a" * 1000).status_code == 303
+    assert upload(bob, jb, content=b"b" * 1000).status_code == 303
