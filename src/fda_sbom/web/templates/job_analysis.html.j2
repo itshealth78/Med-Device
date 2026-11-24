@@ -1,0 +1,191 @@
+{% import "macros.html.j2" as m %}
+<section id="analysis">
+  <h2>Analysis, questionnaire and review</h2>
+  <p class="notice">This analysis is a drafting aid, not a guarantee of clearance. You review, own and submit the result.</p>
+
+  {% if a.running %}
+  <p role="status"><strong>Analysis in progress.</strong> This page refreshes every 5 seconds.</p>
+  {% elif a.failed %}
+  <p class="error" role="alert">The analysis did not finish. Run the analysis again.</p>
+  {% endif %}
+
+  <p>
+    <a href="/jobs/{{ job.id }}/questionnaire">Questionnaire</a>
+    {% if job.status == "open" and not a.running %}
+    <form method="post" action="/jobs/{{ job.id }}/run" class="inline">{{ m.csrf_field(csrf) }}<button type="submit">Run the analysis</button></form>
+    {% else %}
+    <button type="button" disabled>Run the analysis</button>
+    {% endif %}
+  </p>
+
+  {% if not a.overlay_ok %}
+  <div class="error" role="alert">
+    <p>Your review decisions cannot be read. Reset the review to continue; this discards all review decisions.</p>
+    {% if job.status == "open" %}
+    <form method="post" action="/jobs/{{ job.id }}/review/reset">{{ m.csrf_field(csrf) }}
+      <label><input type="checkbox" name="ack" value="1" required> I understand that all review decisions are discarded</label>
+      <button type="submit" class="danger">Reset the review</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if a.state == "none" %}
+  <p>No analysis yet. Upload your inputs, answer the questionnaire if you can, then run the analysis.</p>
+  {% elif a.state == "unreadable" %}
+  <p class="error" role="alert">The last analysis did not finish saving. Run the analysis again to see current results.</p>
+  {% else %}
+  {% set s = a.summary %}
+  <h3>Completeness</h3>
+  <dl>
+    <dt>Components</dt><dd>{{ s.completeness.total }}</dd>
+    <dt>Verified</dt><dd>{{ s.completeness.verified }}</dd>
+    <dt>AI-extracted, not confirmed</dt><dd>{{ s.completeness.ai_unconfirmed }}</dd>
+    <dt>Components with gaps</dt><dd>{{ s.completeness.with_gaps }}</dd>
+    <dt>Gaps</dt><dd>{{ s.completeness.gap_count }}</dd>
+    <dt>Analysed</dt><dd>{{ s.created.strftime('%Y-%m-%d %H:%M') }} UTC</dd>
+  </dl>
+  {% if a.pending %}
+  <p class="notice" role="status">Review changes are not part of the stored analysis until you run the analysis again.</p>
+  {% endif %}
+
+  <h3>Downloads</h3>
+  {% if a.state == "ok" %}
+  <p><a href="/jobs/{{ job.id }}/download/cyclonedx">CycloneDX (JSON)</a> &middot;
+     <a href="/jobs/{{ job.id }}/download/spdx">SPDX (JSON)</a> &middot;
+     <a href="/jobs/{{ job.id }}/download/report">Report (HTML)</a></p>
+  {% else %}
+  <p>This result is larger than the web app can open. Review and exports need a smaller input (a known limit of this version).</p>
+  {% endif %}
+
+  {% if s.warnings %}
+  <h3>Warnings</h3>
+  <ul>{% for w in s.warnings %}<li>{{ w | truncate(300, True) }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if s.local_patch_notes %}
+  <h3>Local patch notes</h3>
+  <ul>{% for n in s.local_patch_notes %}<li>{{ n | truncate(2100, True) }}</li>{% endfor %}</ul>
+  {% endif %}
+
+  <h3>Inputs</h3>
+  <table>
+    <thead><tr><th>File</th><th>Kind</th><th>Outcome</th><th>Components</th></tr></thead>
+    <tbody>{% for o in s.outcomes %}
+      <tr><td class="name">{{ o.display_name | truncate(80, True) }}</td><td>{{ o.kind.value }}</td><td>{{ o.status }}: {{ o.reason | truncate(60, True) }}</td><td>{{ o.component_count }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+
+  {% if a.state == "ok" %}
+  {% if a.conflicts %}
+  <h3>Version conflicts</h3>
+  <ul>{% for c in a.conflicts %}<li>{{ c.component | truncate(80, True) }}:
+    {% for version, source in c.versions %}{{ version | truncate(40, True) }} (from {{ source | truncate(60, True) }}){{ ", " if not loop.last }}{% endfor %}</li>{% endfor %}</ul>
+  {% endif %}
+
+  <h3 id="gaps">Gaps ({{ a.gap_total }})</h3>
+  {% if a.gaps %}
+  <table>
+    <thead><tr><th>Kind</th><th>Component</th><th>Field</th><th>What is missing</th><th>Status</th><th>Justification</th></tr></thead>
+    <tbody>{% for g in a.gaps %}
+      <tr>
+        <td>{{ g.kind }}</td><td class="name">{{ g.component | truncate(60, True) }}</td><td>{{ g.field | truncate(40, True) }}</td>
+        <td>{{ g.message | truncate(200, True) }}</td>
+        <td>{% if g.resolved %}resolved with justification{% else %}open{% endif %}{% if g.pending %} (change pending a new analysis){% endif %}</td>
+        <td>
+          {% if g.resolved %}<p>{{ g.justification | truncate(300, True) }}</p>{% endif %}
+          {% if job.status == "open" %}
+          <form method="post" action="/jobs/{{ job.id }}/gaps/{{ g.qkey }}">{{ m.csrf_field(csrf) }}
+            <input type="hidden" name="page" value="{{ a.page }}"><input type="hidden" name="gpage" value="{{ a.gpage }}">
+            <textarea name="justification" rows="2" maxlength="2000" aria-label="Justification"></textarea>
+            <button type="submit" name="action" value="resolve">Save justification</button>
+            {% if g.resolved or g.pending %}<button type="submit" name="action" value="clear" formnovalidate>Remove</button>{% endif %}
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}</tbody>
+  </table>
+  {% if a.gpages > 1 %}
+  <p class="pager">Gap page {{ a.gpage }} of {{ a.gpages }}
+    {% if a.gpage > 1 %}<a href="/jobs/{{ job.id }}?gpage={{ a.gpage - 1 }}&amp;page={{ a.page }}#gaps">Previous</a>{% endif %}
+    {% if a.gpage < a.gpages %}<a href="/jobs/{{ job.id }}?gpage={{ a.gpage + 1 }}&amp;page={{ a.page }}#gaps">Next</a>{% endif %}</p>
+  {% endif %}
+  {% else %}
+  <p>No gaps were found. That is a statement about the inputs you gave, not about the device.</p>
+  {% endif %}
+
+  <h3 id="components">Components ({{ a.total }})</h3>
+  <table>
+    <thead><tr><th>Name</th><th>Version</th><th>Supplier</th><th>Support level</th><th>End of support</th><th>Vulnerability check</th><th>Review</th></tr></thead>
+    <tbody>{% for c in a.rows %}
+      <tr>
+        <td class="name">{{ c.name | truncate(80, True) }}</td><td>{{ c.version | truncate(40, True) }}</td>
+        <td>{{ c.producer | truncate(60, True) }}</td><td>{{ c.support }}</td><td>{{ c.eos }}</td>
+        <td>{% if c.coverage == "not covered" %}Not covered by the vulnerability check
+            {%- elif c.coverage == "partly covered" %}Partly covered by the vulnerability check ({{ c.vulns }} listed)
+            {%- else %}Covered: {{ c.vulns }} known listed{% endif %}</td>
+        <td>
+          {% if c.confirmed %}confirmed by you{% elif c.needs_confirm %}not confirmed{% endif %}
+          {% if c.pending_confirm %}(confirmation pending a new analysis){% endif %}
+          {% if c.edited %}<br>edited by you: {{ c.edited | join(", ") }}{% endif %}
+          {% if job.status == "open" %}
+          <details><summary>Review</summary>
+            <form method="post" action="/jobs/{{ job.id }}/components/{{ c.qid }}/confirm">{{ m.csrf_field(csrf) }}
+              <input type="hidden" name="page" value="{{ a.page }}"><input type="hidden" name="gpage" value="{{ a.gpage }}">
+              {% if c.confirmed or c.pending_confirm %}<button type="submit" name="action" value="unconfirm">Remove confirmation</button>
+              {% else %}<button type="submit" name="action" value="confirm">Confirm this component</button>{% endif %}
+            </form>
+            <form method="post" action="/jobs/{{ job.id }}/components/{{ c.qid }}/edit">{{ m.csrf_field(csrf) }}
+              <input type="hidden" name="page" value="{{ a.page }}"><input type="hidden" name="gpage" value="{{ a.gpage }}">
+              <p>Leave a field blank to keep it as it is.</p>
+              <label>Name <input type="text" name="name" maxlength="500" placeholder="{{ c.name | truncate(80, True) }}"></label>
+              <label>Version <input type="text" name="version" maxlength="500" placeholder="{{ c.version | truncate(40, True) }}"></label>
+              <label>Supplier <input type="text" name="producer" maxlength="500" placeholder="{{ c.producer | truncate(60, True) }}"></label>
+              <label>Identifiers (purl or CPE, one per line) <textarea name="identifiers" rows="2"></textarea></label>
+              <label>Origin <select name="origin"><option value="">(no change)</option><option>commercial</option><option>open_source</option><option>manufacturer</option><option>unknown</option></select></label>
+              <label>Support level <select name="support_level"><option value="">(no change)</option><option>actively_maintained</option><option>no_longer_maintained</option><option>abandoned</option><option>unknown</option></select></label>
+              <label>End of support (YYYY-MM-DD) <input type="text" name="end_of_support" maxlength="10"></label>
+              <label>Licenses (one per line) <textarea name="licenses" rows="2"></textarea></label>
+              <label>Device functions (one per line) <textarea name="device_functions" rows="2"></textarea></label>
+              <label>Mitigation <textarea name="mitigation" rows="2" maxlength="2000"></textarea></label>
+              <button type="submit">Save edit</button>
+            </form>
+            {% if c.pending_edits %}
+            <form method="post" action="/jobs/{{ job.id }}/components/{{ c.qid }}/edit">{{ m.csrf_field(csrf) }}
+              <input type="hidden" name="page" value="{{ a.page }}"><input type="hidden" name="gpage" value="{{ a.gpage }}">
+              {% for f in c.pending_edits %}<button type="submit" name="revert" value="{{ f }}">Revert {{ f }}</button>{% endfor %}
+            </form>
+            {% endif %}
+          </details>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}</tbody>
+  </table>
+  {% if a.pages > 1 %}
+  <p class="pager">Page {{ a.page }} of {{ a.pages }}
+    {% if a.page > 1 %}<a href="/jobs/{{ job.id }}?page={{ a.page - 1 }}&amp;gpage={{ a.gpage }}#components">Previous</a>{% endif %}
+    {% if a.page < a.pages %}<a href="/jobs/{{ job.id }}?page={{ a.page + 1 }}&amp;gpage={{ a.gpage }}#components">Next</a>{% endif %}</p>
+  {% endif %}
+  {% endif %}
+  {% endif %}
+
+  {% if job.status == "open" and a.overlay_ok and a.state != "none" %}
+  <h3>Reset review</h3>
+  <form method="post" action="/jobs/{{ job.id }}/review/reset">{{ m.csrf_field(csrf) }}
+    <label><input type="checkbox" name="ack" value="1" required> I understand that all review decisions are discarded</label>
+    <button type="submit" class="danger">Reset the review</button>
+  </form>
+  {% endif %}
+
+  <h3 id="finalize">Finalize</h3>
+  {% if job.status == "open" %}
+  <p>Finalizing is permanent. It fixes the stored analysis, and no further uploads, answers, reviews or runs are possible afterwards. Run the analysis again after your last review change first.</p>
+  <form method="post" action="/jobs/{{ job.id }}/finalize">{{ m.csrf_field(csrf) }}
+    <label><input type="checkbox" name="ack" value="1" required> I understand this is a draft prepared by software and that I review, own and submit it</label>
+    <button type="submit" class="danger">Finalize this job</button>
+  </form>
+  {% else %}
+  <p>This job is finalized. Its stored analysis is fixed and downloads are checked against it.</p>
+  {% endif %}
+</section>

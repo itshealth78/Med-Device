@@ -29,6 +29,9 @@ CSRF_HEADER = "x-csrf-token"
 
 CSP = ("default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; "
        "base-uri 'none'; frame-ancestors 'none'")
+# The one policy a route may set for itself (the HTML report): no script, no network, sandboxed even
+# if opened inline. The middleware keeps a downstream CSP only when it is exactly this string.
+REPORT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
 PERMISSIONS = ("accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), "
                "microphone=(), payment=(), usb=()")
 
@@ -48,6 +51,17 @@ ERRORS = {
     "too_large": (413, "Too large", "The request is too large."),
     "unsupported": (415, "Unsupported", "The request format is not supported."),
     "rate_limited": (429, "Too many attempts", "Too many attempts. Try again later."),
+    "no_analysis_download": (409, "No analysis yet", "Run the analysis before downloading."),
+    "no_analysis_final": (409, "No analysis yet", "Run the analysis before finalizing."),
+    "not_analyzed": (409, "Run the analysis again", "Review changes are not part of the stored analysis. "
+                     "Run the analysis again before finalizing."),
+    "changed": (409, "Result changed", "The stored analysis changed while finalizing. Try again."),
+    "ack_required": (400, "Acknowledgement required", "Tick the acknowledgement box to continue."),
+    "result_too_large": (413, "Result too large", "This result is larger than the web app can open. "
+                         "Review and exports need a smaller input (a known limit of this version)."),
+    "result_unreadable": (409, "Result unreadable", "The stored analysis cannot be read. Run the analysis again."),
+    "review_unreadable": (409, "Review data unreadable", "The review data cannot be read. "
+                          "Reset the review from the job page."),
     "server_error": (500, "Something went wrong", "Something went wrong."),
     "busy": (503, "Server busy", "The server is busy. Try again shortly."),
 }
@@ -109,7 +123,8 @@ class WebDeps:
     gate: UploadGate
     log_key: bytes  # subkey of the server secret for log/rate-limit email identifiers
     now: Any
-    deps_factory: Any = None  # 13b: builds pipeline Dependencies
+    deps_factory: Any = None  # builds pipeline Dependencies for each run
+    runs: Any = None  # runs.RunPool
     xff_warned: float = float("-inf")  # when the last missing-X-Forwarded-For warning was logged
 
     @property
@@ -152,10 +167,10 @@ class SecurityMiddleware:
         self.errors = errors
         self.limit = config.max_request_bytes
 
-    def _headers(self, path: str, status: int) -> list[tuple[bytes, bytes]]:
+    def _headers(self, path: str, status: int, csp: str = CSP) -> list[tuple[bytes, bytes]]:
         static_ok = path.startswith("/static/") and status in (200, 304)
         headers = {
-            "content-security-policy": CSP, "x-content-type-options": "nosniff",
+            "content-security-policy": csp, "x-content-type-options": "nosniff",
             "referrer-policy": "no-referrer", "x-frame-options": "DENY",
             "permissions-policy": PERMISSIONS, "cross-origin-opener-policy": "same-origin",
             "cross-origin-resource-policy": "same-origin",
@@ -176,8 +191,11 @@ class SecurityMiddleware:
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 state["status"] = message["status"]
-                kept = [(k, v) for k, v in message.get("headers", ()) if k.lower() not in _MANAGED]
-                message = {**message, "headers": kept + self._headers(path, message["status"])}
+                own = message.get("headers", ())
+                kept = [(k, v) for k, v in own if k.lower() not in _MANAGED]
+                csp = next((v.decode("latin-1") for k, v in own
+                            if k.lower() == b"content-security-policy" and v == REPORT_CSP.encode()), CSP)
+                message = {**message, "headers": kept + self._headers(path, message["status"], csp)}
             await send(message)
 
         async def respond(response: Response):

@@ -78,15 +78,6 @@ async def job_create(request: Request):
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 
-@router.get("/jobs/{job_id}")
-async def job_detail(request: Request, job_id: str):
-    auth = await run_in_threadpool(require_auth, request)
-    store = deps_of(request).store
-    job = await _call(store.get_job, job_id, auth.user_id)
-    uploads = await _call(store.list_uploads, job_id, auth.user_id)
-    return render(request, "job.html.j2", auth=auth, job=job, uploads=uploads, kinds=OFFERED_KINDS)
-
-
 async def _delete(request: Request, job_id: str, auth) -> None:
     store = deps_of(request).store
     await _call(store.get_job, job_id, auth.user_id)  # delete_job is a silent no-op: 404 comes from here

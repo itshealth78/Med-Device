@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from fda_sbom.inputs.sanitize import MAX_INPUT, safe_text
 from fda_sbom.jobs.errors import (
@@ -708,6 +709,14 @@ class JobStore:
         with self._conn() as conn:
             if not self._held(self._owned(conn, job_id, owner_id), token):
                 raise JobBusy(SUPERSEDED)
+
+    @_guarded
+    def run_status(self, job_id: str, owner_id: str) -> Literal["idle", "running"]:
+        """Read-only: "running" while a run holds the lock and was heard from within the TTL (the same
+        test begin_run uses), else "idle". JobNotFound for an unknown or foreign job."""
+        _check_id(job_id)
+        with self._conn() as conn:
+            return "running" if self._active(self._owned(conn, job_id, owner_id)) else "idle"
 
     # ------------------------------------------------------------- results
 

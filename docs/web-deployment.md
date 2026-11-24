@@ -17,6 +17,7 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 | `FDA_SBOM_ALLOW_REGISTRATION` | `1` enables self-registration (off by default, see below); the old name `FDA_ALLOW_REGISTRATION` is not an alias and only logs a warning |
 | `FDA_SBOM_INSECURE_COOKIES` | `1`: development over plain HTTP only |
 | `FDA_SBOM_MAX_UPLOAD_BYTES` | per-file upload cap in bytes (default 104857600 = 100 MiB) |
+| `FDA_SBOM_CONCURRENT_RUNS` | analyses that may run at once in this process (default 2); see below |
 
 ## Things that bite
 
@@ -44,3 +45,27 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 - **CSRF for API clients.** State-changing requests need the token in the `csrf` form field or in the
   `X-CSRF-Token` header (the contract for `DELETE /jobs/{id}` and any non-form client). The token is the
   one embedded in the authenticated pages.
+
+## Analyses, review and downloads
+
+- **Concurrent runs.** An analysis runs in a bounded in-process worker pool of `FDA_SBOM_CONCURRENT_RUNS`
+  workers (default 2). There is no queue: when every worker is busy `POST /jobs/{id}/run` answers `503`
+  with `Retry-After: 30`, and a second run for a job that already has one answers `409`. Each run holds
+  its job's parsed inputs and result in memory, so size the variable to the host. A run that ends in an
+  unexpected error is logged by exception class and job id only; the job page then says the analysis did
+  not finish (this note is kept in memory and is lost on restart; the run flag itself is released by the
+  store). On shutdown the pool stops accepting runs; runs already in progress are not interrupted.
+- **Result size.** Pages, review and downloads load the stored result (at most 32 MiB). A larger result
+  shows its summary and a constant "needs a smaller input" message and downloads answer `413`: a known
+  limit of this version.
+- **Download API.** `GET /jobs/{id}/download/{cyclonedx|spdx|report}` with the session cookie. `404`
+  for an unknown format or job (identical for another user's job), `409` before any analysis or when the
+  stored result fails its hash check (a finalized job is checked against the hash pinned at finalization),
+  `413` for a result over the load limit. Success is an attachment named `fda-sbom-<job id>.<ext>` (never
+  the device name) with `Cache-Control: no-store` and `Content-Type` `application/vnd.cyclonedx+json`,
+  `application/json` or `text/html; charset=utf-8`. The HTML report carries its own
+  `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox`).
+  Exports reflect the stored analysis; review changes made since the last run are not in them.
+- **State-changing routes** (`/run`, `/questionnaire`, `/gaps/{key}`, `/components/{id}/confirm|edit`,
+  `/review/reset`, `/finalize`) all need the CSRF token (`csrf` field or `X-CSRF-Token` header). `{key}` and
+  `{id}` are URL-encoded in the path (encode `/` as `%2F`).

@@ -24,7 +24,7 @@ def test_create_job_and_view_detail(app):
     job = new_job(client, "Infusion Pump", "2.1.0")
     page = client.get(f"/jobs/{job}")
     assert page.status_code == 200
-    for text in ("Infusion Pump", "2.1.0", "open", "next step"):
+    for text in ("Infusion Pump", "2.1.0", "open", "No analysis yet"):
         assert text in page.text
     for kind in ("manifest", "existing_sbom", "container", "binary", "source_archive", "document"):
         assert f'<option value="{kind}">' in page.text

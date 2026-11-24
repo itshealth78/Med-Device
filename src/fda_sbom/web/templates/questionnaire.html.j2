@@ -1,0 +1,30 @@
+{% extends "base.html.j2" %}
+{% block title %}Questionnaire{% endblock %}
+{% block content %}
+<h1>Questionnaire</h1>
+<p><a href="/jobs/{{ job.id }}">Back to the job</a></p>
+{% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<p>Answer what you know. These answers become components in the draft; a question left blank stays a gap. Leave a field blank if you do not know it. Answers are used the next time you run the analysis.</p>
+{% if job.status == "open" %}
+<form method="post" action="/jobs/{{ job.id }}/questionnaire">
+  {{ m.csrf_field(csrf) }}
+  {% for q in questions %}
+  <fieldset>
+    <legend>{{ q.prompt }}</legend>
+    {% if q.note %}
+    <label>Note <textarea name="{{ q.id }}__name" rows="4" maxlength="2000">{{ q.name }}</textarea></label>
+    {% else %}
+    <label>Name <input type="text" name="{{ q.id }}__name" maxlength="200" value="{{ q.name }}"></label>
+    <label>Version <input type="text" name="{{ q.id }}__version" maxlength="200" value="{{ q.version }}"></label>
+    <label>Supplier <input type="text" name="{{ q.id }}__producer" maxlength="200" value="{{ q.producer }}"></label>
+    <label><input type="checkbox" name="{{ q.id }}__patched" value="1"{% if q.patched %} checked{% endif %}> We patched it locally</label>
+    {% endif %}
+  </fieldset>
+  {% endfor %}
+  <button type="submit">Save answers</button>
+</form>
+{% else %}
+<p>This job is finalized and accepts no more answers.</p>
+{% endif %}
+{% endblock %}

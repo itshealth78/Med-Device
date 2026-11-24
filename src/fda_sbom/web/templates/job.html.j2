@@ -1,7 +1,9 @@
 {% extends "base.html.j2" %}
 {% block title %}Job{% endblock %}
+{% block head %}{% if a.running %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
 {% block content %}
 <h1>{{ job.device_name | truncate(80, True) }}</h1>
+{% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}
 <dl>
   <dt>Build version</dt><dd>{{ job.build_version | truncate(40, True) }}</dd>
   <dt>Created</dt><dd>{{ job.created.strftime('%Y-%m-%d %H:%M') }} UTC</dd>
@@ -38,12 +40,7 @@
   {% endif %}
 </section>
 
-{% block analysis %}
-<section id="analysis">
-  <h2>Analysis, questionnaire and review</h2>
-  <p>Analysis, questionnaire and review arrive in the next step.</p>
-</section>
-{% endblock %}
+{% block analysis %}{% include "job_analysis.html.j2" %}{% endblock %}
 
 <section id="danger">
   <h2>Delete this job</h2>

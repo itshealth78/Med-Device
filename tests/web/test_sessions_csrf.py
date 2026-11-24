@@ -1,10 +1,11 @@
 import hashlib
 import hmac
+import re
 
 import pytest
 
 from fda_sbom.jobs import JobStore
-from fda_sbom.web import routes_auth, routes_jobs
+from fda_sbom.web import routes_auth, routes_jobs, routes_review
 from fda_sbom.web.app import create_app
 from fda_sbom.web.config import WebConfig
 from web_helpers import sql, PASSWORD, SESSION, login, new_client, new_job, page_csrf, register, signed_in
@@ -124,14 +125,14 @@ def test_every_state_changing_route_enforces_the_token(app):
     client = signed_in(app)
     job = new_job(client)
     seen = 0
-    for route in routes_auth.router.routes + routes_jobs.router.routes:
+    for route in routes_auth.router.routes + routes_jobs.router.routes + routes_review.router.routes:
         methods = UNSAFE & set(route.methods)
         for method in methods:
             seen += 1
-            path = route.path.replace("{job_id}", job)
+            path = re.sub(r"\{(?!job_id)[^}]+\}", "x", route.path.replace("{job_id}", job))
             r = client.request(method, path, data={"device_name": "x"})
             assert r.status_code == 403, (method, route.path, r.status_code)
-    assert seen >= 6
+    assert seen >= 14
     assert _job_count(app) == 1
 
 
