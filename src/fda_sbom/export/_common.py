@@ -181,10 +181,10 @@ def vuln_coverage(c: Component) -> str:
     """"not covered" | "partly covered" | "covered". The same rule as report.py
     (_vuln_status and _partial_reasons); tests/export asserts the two agree. A
     status other than ok, or an unknown version, is never covered; ok with a
-    vuln_lookup or vuln_ids_dropped flag is only partly covered."""
+    vuln_lookup, vuln_ids_dropped or vulns_truncated flag is only partly covered."""
     if c.lookup_status.get("vuln") != "ok" or c.version == "unknown":
         return "not covered"
-    if "vuln_lookup" in c.unknown_fields or "vuln_ids_dropped" in c.unknown_fields:
+    if any(k in c.unknown_fields for k in ("vuln_lookup", "vuln_ids_dropped", "vulns_truncated")):
         return "partly covered"
     return "covered"
 

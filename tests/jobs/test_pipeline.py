@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from fda_sbom.enrich.clients import LookupFailed, VulnRecord
+from fda_sbom.enrich.clients import LookupFailed, ServiceUnavailable, VulnRecord
 from fda_sbom.gaps import summarize
 from fda_sbom.inputs.errors import LlmUnavailable, MissingApiKey
 from fda_sbom.inputs.questionnaire import Answer
 from fda_sbom.jobs import InputKind, JobBusy, JobError, JobLocked, JobNotFound, JobStore, pipeline, review
-from fda_sbom.jobs.errors import JobTooLarge, PipelineFailed, ResultTooLarge
+from fda_sbom.jobs.errors import JobTooLarge, PipelineFailed, ResultTooLarge, ResultUnreadable
 from fda_sbom.jobs import store as store_module
 from fda_sbom.jobs.isolation import IsolationFailed
 from fda_sbom.jobs.pipeline import (
@@ -1179,7 +1179,7 @@ class Support:
     def lookup(self, n, v): return None
 entry = '"node_modules/pkg%d":{"version":"1.%d.0","resolved":"https://registry.example/p/%d.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}'
 parts, total, i = [], 0, 0
-while total < 15 * 1024 * 1024:
+while total < 7 * 1024 * 1024:  # about 33,000 packages: under the 50,000 component cap
     e = entry % (i, i % 100, i); parts.append(e); total += len(e) + 1; i += 1
 body = ('{"lockfileVersion":3,"packages":{"":{},' + ",".join(parts) + '}}').encode()
 del parts
@@ -1198,14 +1198,14 @@ print(json.dumps({"components": len(result.document.components), "seconds": time
 
 
 @pytest.mark.slow
-def test_the_whole_pipeline_on_a_15_mib_package_lock_stays_within_memory():
+def test_the_whole_pipeline_on_a_7_mib_package_lock_stays_within_memory():
     import subprocess as sp
     import sys
     out = sp.run([sys.executable, "-c", _PIPELINE_PROBE, str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)],
                  capture_output=True, text=True, check=True, timeout=600).stdout
     result = json.loads(out.strip().splitlines()[-1])
     print(result)
-    assert result["components"] > 70_000 and result["delta_mb"] < 700, result
+    assert result["components"] > 30_000 and result["delta_mb"] < 700, result
 
 
 # ---------------------------------------------------------------- the rest
@@ -1309,13 +1309,13 @@ def test_run_start_removes_only_other_workdirs_and_a_failed_removal_is_a_warning
 
 class CountingVuln:
     """Returns one record per call, failing on the 1-based call numbers in `fail_calls`."""
-    def __init__(self, fail_calls=(), always=False):
-        self.calls, self.fail_calls, self.always = 0, set(fail_calls), always
+    def __init__(self, fail_calls=(), always=False, error=ServiceUnavailable):
+        self.calls, self.fail_calls, self.always, self.error = 0, set(fail_calls), always, error
 
     def lookup(self, identifier, version):
         self.calls += 1
         if self.always or self.calls in self.fail_calls:
-            raise LookupFailed("down")
+            raise self.error("down")
         return []
 
 
@@ -1462,14 +1462,14 @@ def test_missing_or_mismatched_summary_is_a_constant_error(store, job, deps):
         pipeline.load_result_summary(store, job, "alice")
 
 
-def test_result_is_written_before_its_summary(store, job, deps, monkeypatch):
+def test_summary_is_invalidated_first_then_result_then_the_real_summary(store, job, deps, monkeypatch):
     add(store, job, "requirements.txt", REQ, InputKind.manifest)
     order = []
     real = JobStore.write_result
     monkeypatch.setattr(JobStore, "write_result",
                         lambda self, j, o, name, data, **kw: (order.append(name), real(self, j, o, name, data, **kw))[1])
     run(store, job, deps)
-    assert order == ["result.json", "summary.json"]
+    assert order == ["summary.json", "result.json", "summary.json"]  # invalidate, replace, re-validate
 
 
 def test_read_result_bytes_serves_the_stored_file_untouched(store, job, deps):
@@ -1534,8 +1534,266 @@ def test_a_20_mib_cyclonedx_of_empty_entries_is_refused_within_600_mb():
     assert result["bytes"] > 19 * 2**20 and result["delta_mb"] < 600, result
 
 
+# ================================================================ fix round 4
+
+# ------------------------------------------------- summary/result pairing
+
+def test_a_crash_before_the_new_summary_never_serves_the_old_one(store, job, make_deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, make_deps(now=lambda: datetime(2026, 11, 23, 12, tzinfo=timezone.utc)))
+    old_size = len(store.read_result(job, "alice", "result.json"))
+    real = JobStore.write_result
+    writes = []
+
+    def crash_on_the_summary(self, j, o, name, data, **kw):
+        writes.append(name)
+        if writes == ["summary.json", "result.json", "summary.json"]:
+            raise OSError("crash")
+        return real(self, j, o, name, data, **kw)
+    monkeypatch.setattr(JobStore, "write_result", crash_on_the_summary)
+    with pytest.raises(OSError):
+        run(store, job, make_deps(now=lambda: datetime(2027, 1, 2, 12, tzinfo=timezone.utc)))
+    monkeypatch.undo()
+    assert len(store.read_result(job, "alice", "result.json")) == old_size  # same size: the old check was blind
+    with pytest.raises(ResultUnreadable, match="^stored result summary is unavailable$"):
+        pipeline.load_result_summary(store, job, "alice")
+
+
+def test_a_normal_run_pairs_the_summary_with_its_result(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    summary = pipeline.load_result_summary(store, job, "alice", verify=True)
+    import hashlib
+    assert summary.result_sha256 == hashlib.sha256(store.read_result(job, "alice", "result.json")).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{32}", summary.run_id)
+    run(store, job, deps)
+    assert pipeline.load_result_summary(store, job, "alice").run_id != summary.run_id  # a fresh id per run
+
+
+def test_verify_detects_a_tampered_result_of_the_same_size(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    path = store._job_dir(job) / "results" / "result.json"
+    data = path.read_bytes()
+    path.write_bytes(data.replace(b"requests", b"requesTs", 1))
+    assert pipeline.load_result_summary(store, job, "alice") is not None  # the cheap check cannot see it
+    with pytest.raises(ResultUnreadable, match="^stored result summary is unavailable$"):
+        pipeline.load_result_summary(store, job, "alice", verify=True)
+
+
+def test_an_invalid_summary_marker_is_refused(store, job, deps):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    store.write_result(job, "alice", "summary.json", b"{}")
+    with pytest.raises(ResultUnreadable):
+        pipeline.load_result_summary(store, job, "alice")
+
+
+def test_a_superseded_run_writes_neither_result_nor_summary(store, job, make_deps, clock):
+    add(store, job, "image.tar", b"data", InputKind.container)
+    run(store, job, make_deps())
+    before = (store.read_result(job, "alice", "result.json"), store.read_result(job, "alice", "summary.json"))
+
+    class TakeoverRunner(FakeRunner):
+        def run(self, args, timeout):
+            clock.t += timedelta(seconds=1800)
+            store.begin_run(job, "alice")
+            return super().run(args, timeout)
+    # run 2 is superseded while scanning; the summary must stay the valid one of run 1
+    with pytest.raises(JobBusy):
+        run(store, job, make_deps(runner=TakeoverRunner(), now=lambda: datetime(2030, 1, 1, tzinfo=timezone.utc)))
+    after = (store.read_result(job, "alice", "result.json"), store.read_result(job, "alice", "summary.json"))
+    assert after == before
+
+
+# ----------------------------------------------------- 50,000 components
+
+def test_the_component_cap_is_50000():
+    assert pipeline.MAX_COMPONENTS == 50_000
+
+
+def test_an_over_cap_result_fails_early_without_building_it(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    before = store.read_result(job, "alice", "result.json")
+    arch = add(store, job, "src.zip", zip_bytes({"requirements.txt": REQ}), InputKind.source_archive)
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 1000)  # 4 components cannot fit in 1 KB
+    built = []
+    monkeypatch.setattr(pipeline.enrich_module, "enrich", lambda *a: built.append(1))
+    with pytest.raises(ResultTooLarge, match="^result too large$"):
+        run(store, job, deps)
+    assert built == []  # failed before enrichment, on the estimate from the counts
+    monkeypatch.undo()
+    assert store.read_result(job, "alice", "result.json") == before
+    assert _stored(store, job, arch).is_file() and not store.list_uploads(job, "alice")[1].purged
+    store.begin_run(job, "alice")  # the lock was released
+
+
+def test_the_streamed_dump_stops_as_soon_as_it_passes_the_cap(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    monkeypatch.setattr(pipeline, "EST_COMPONENT_BYTES", 1)  # defeat the estimate: only the dump can object
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 800)
+    with pytest.raises(ResultTooLarge, match="^result too large$"):
+        run(store, job, deps)
+    assert store.read_result(job, "alice", "result.json") is None
+    assert store.read_result(job, "alice", "summary.json") is None  # nothing was invalidated or written
+
+
+def test_many_vulnerabilities_make_the_estimate_fail_the_run_early(store, job, make_deps, monkeypatch):
+    class Noisy:
+        def lookup(self, identifier, version):
+            return [VulnRecord(id=f"CVE-2024-{i:05d}", source="osv", aliases=[]) for i in range(500)]
+    monkeypatch.setattr(store_module, "MAX_RESULT_BYTES", 600_000)
+    for i in range(3):
+        add(store, job, f"s{i}.json", json.dumps({"bomFormat": "CycloneDX", "components": [
+            {"name": f"c{i}-{n}", "version": "1", "purl": f"pkg:npm/c{i}-{n}@1"} for n in range(300)]}).encode(),
+            InputKind.existing_sbom)
+    with pytest.raises(ResultTooLarge):
+        run(store, job, make_deps(vuln=Noisy()))
+
+
+def test_a_component_with_600_vulnerabilities_keeps_500_flags_it_and_has_a_gap(store, job, make_deps):
+    class Noisy:
+        def lookup(self, identifier, version):
+            return [VulnRecord(id=f"CVE-2024-{i:05d}", source="osv", aliases=[]) for i in range(600)]
+    add(store, job, "s.json", (FIXTURES / "sample.cdx.json").read_bytes(), InputKind.existing_sbom)
+    result = run(store, job, make_deps(vuln=Noisy()))
+    comp = next(c for c in result.document.components if c.name == "openssl")
+    assert len(comp.vulnerabilities) == 500 and "vulns_truncated" in comp.unknown_fields
+    assert any(g.kind == "vulns_truncated" and g.component_id == comp.id for g in result.gaps)
+
+
+_FIFTY_K_PROBE = r"""
+import json, resource, sys, time, tempfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+sys.path[:0] = [sys.argv[1]]
+from fda_sbom.jobs import InputKind, JobStore, pipeline, store as store_module
+class Vuln:
+    def lookup(self, i, v): return []
+class Kev:
+    def is_known_exploited(self, i): return False
+class Support:
+    def lookup(self, n, v): return None
+mode = sys.argv[2]
+if mode == "minimal":
+    parts = ['{"name":"m%d"}' % i for i in range(50_000)]
+else:  # purl, version, license, hash
+    parts = ['{"type":"library","name":"lib%d","version":"1.%d.0","purl":"pkg:npm/lib%d@1.%d.0","licenses":[{"license":{"id":"MIT"}}],"hashes":[{"alg":"SHA-256","content":"%064x"}]}' % (i, i % 50, i, i % 50, i) for i in range(50_000)]
+body = ('{"bomFormat":"CycloneDX","specVersion":"1.5","components":[' + ",".join(parts) + "]}").encode()
+del parts
+store = JobStore(Path(tempfile.mkdtemp()) / "data")
+job = store.create_job("a", "Pump", "1")
+store.add_upload(job, "a", "big.cdx.json", body, InputKind.existing_sbom)
+size = len(body)
+del body
+deps = pipeline.Dependencies(Vuln(), Kev(), Support(), None, None, date(2026, 11, 23),
+                             lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+start = time.monotonic()
+result = pipeline.run_pipeline(store, job, "a", deps)
+stored = store.result_size(job, "a", "result.json")
+print(json.dumps({"bytes": size, "components": len(result.document.components), "stored_mb": stored / 2**20,
+                  "seconds": time.monotonic() - start,
+                  "delta_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base) / 1024}))
+"""
+
+
+def _fifty_k(mode):
+    import subprocess as sp
+    import sys
+    out = sp.run([sys.executable, "-c", _FIFTY_K_PROBE, str(Path(__file__).parents[2] / "src"), mode],
+                 capture_output=True, text=True, check=True, timeout=900).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
 @pytest.mark.slow
-def test_a_90000_component_cyclonedx_through_the_whole_pipeline_stays_bounded():
-    result = _sbom_probe("legit")
-    print(result)
-    assert result["components"] == 90_000 and result["delta_mb"] < 700, result
+@pytest.mark.parametrize("mode", ["minimal", "realistic"])
+def test_fifty_thousand_components_run_whole_pipeline_within_bounds(mode):
+    result = _fifty_k(mode)
+    print(mode, result)
+    assert result["components"] == 50_000 and result["stored_mb"] < 160, result
+    assert result["delta_mb"] < 700, result
+
+
+# ------------------------------------------------------------- the minors
+
+def test_a_document_extraction_over_the_remaining_budget_fails_that_upload_only(store, job, make_deps, monkeypatch):
+    reply = json.dumps([{"name": "openssl", "version": "3.0.13", "producer": "OpenSSL Project"},
+                        {"name": "zlib", "version": "1.3.1", "producer": "zlib"}])
+    doc = "openssl 3.0.13 OpenSSL Project\nzlib 1.3.1 zlib\n"
+    up = add(store, job, "notes.txt", doc.encode(), InputKind.document)
+    add(store, job, "requirements.txt", b"six==1.16.0\n", InputKind.manifest)
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 2)  # room for two: the document brings two, the manifest one
+    result = run(store, job, make_deps(llm=FakeLlm(reply)))
+    assert outcome(result, up).status == "parsed"
+    monkeypatch.setattr(pipeline, "MAX_COMPONENTS", 1)
+    result = run(store, job, make_deps(llm=FakeLlm(reply)))
+    assert outcome(result, up).reason == "over_component_limit"
+    assert names(result) == ["six"]
+
+
+def test_load_result_boundary_at_exactly_the_guard_size(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    size = store.result_size(job, "alice", "result.json")
+    monkeypatch.setattr(pipeline, "MAX_LOAD_BYTES", size)
+    assert load_result(store, job, "alice") is not None
+    monkeypatch.setattr(pipeline, "MAX_LOAD_BYTES", size - 1)
+    with pytest.raises(ResultTooLarge, match="^result too large to load$"):
+        load_result(store, job, "alice")
+
+
+def test_load_result_rechecks_the_size_after_the_read(store, job, deps, monkeypatch):
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    size = store.result_size(job, "alice", "result.json")
+    monkeypatch.setattr(pipeline, "MAX_LOAD_BYTES", size - 1)
+    monkeypatch.setattr(JobStore, "result_size", lambda self, *a: 1)  # the file "grew" after the first check
+    with pytest.raises(ResultTooLarge, match="^result too large to load$"):
+        load_result(store, job, "alice")
+
+
+def test_open_result_streams_the_stored_bytes(store, job, deps):
+    assert pipeline.open_result(store, job, "alice") is None
+    add(store, job, "requirements.txt", REQ, InputKind.manifest)
+    run(store, job, deps)
+    expected = store.read_result(job, "alice", "result.json")
+    with pipeline.open_result(store, job, "alice") as handle:
+        assert handle.size == len(expected) and handle.fileobj.read() == expected
+
+
+def test_open_result_refuses_a_symlinked_name(store, job, tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"top secret")
+    store.write_result(job, "alice", "a", b"x")
+    (store._job_dir(job) / "results" / "link").symlink_to(secret)
+    with pytest.raises(ResultUnreadable):
+        pipeline.open_result(store, job, "alice", "link")
+    with pytest.raises(JobNotFound):
+        pipeline.open_result(store, job, "mallory", "a")
+
+
+# ---------------------------------------------------- what trips the breaker
+
+def test_sixty_consecutive_rejections_do_not_open_the_breaker(store, job, make_deps):
+    _manifest_with(store, job, 200)
+    vuln = CountingVuln(fail_calls=range(1, 61), error=LookupFailed)  # 60 deterministic 4xx-style failures
+    result = run(store, job, make_deps(vuln=vuln))
+    states = [c.lookup_status["vuln"] for c in result.document.components]
+    assert vuln.calls == 200 and states.count("failed") == 60 and states.count("ok") == 140
+    assert not [w for w in result.warnings if "failed repeatedly" in w]
+
+
+def test_fifty_consecutive_outages_open_the_breaker(store, job, make_deps):
+    _manifest_with(store, job, 200)
+    vuln = CountingVuln(always=True, error=ServiceUnavailable)
+    result = run(store, job, make_deps(vuln=vuln))
+    assert vuln.calls == 50 and any("vulnerability lookup service failed repeatedly" in w for w in result.warnings)
+
+
+def test_an_unexpected_client_exception_counts_as_an_outage(store, job, make_deps):
+    _manifest_with(store, job, 200)
+    vuln = CountingVuln(always=True, error=OSError)
+    run(store, job, make_deps(vuln=vuln))
+    assert vuln.calls == 50

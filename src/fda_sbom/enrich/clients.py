@@ -45,6 +45,12 @@ class LookupFailed(Exception):
     """A lookup could not be completed. Messages are constant: no URLs, bodies or payloads."""
 
 
+class ServiceUnavailable(LookupFailed):
+    """The service itself could not answer: a transport error, a timeout, a 5xx or a 429.
+    Only these count toward a run's circuit breaker; a deterministic rejection of one
+    request (another 4xx, an odd body) is a plain LookupFailed."""
+
+
 class VulnRecord(BaseModel):
     id: str
     source: str
@@ -92,6 +98,8 @@ def _fetch_json(http: httpx.Client, method: str, url: str, host: str,
         with http.stream(method, url, json=payload) as response:
             if response.url.host != host:
                 raise LookupFailed("host not allowed")
+            if response.status_code == 429 or response.status_code >= 500:
+                raise ServiceUnavailable("service unavailable")
             if response.status_code != 200:
                 raise LookupFailed("unexpected status")
             declared = response.headers.get("content-length", "")
@@ -103,7 +111,7 @@ def _fetch_json(http: httpx.Client, method: str, url: str, host: str,
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise LookupFailed("response too large")
     except httpx.HTTPError as exc:
-        raise LookupFailed(type(exc).__name__) from None
+        raise ServiceUnavailable(type(exc).__name__) from None
     try:
         return json.loads(bytes(body))
     except (ValueError, RecursionError):  # ValueError covers UnicodeDecodeError and JSONDecodeError

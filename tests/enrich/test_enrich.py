@@ -10,6 +10,7 @@ from fda_sbom.enrich.clients import (
     CisaKevClient,
     EndOfLifeClient,
     LookupFailed,
+    ServiceUnavailable,
     OsvClient,
     SupportInfo,
     split_purl_version,
@@ -460,3 +461,51 @@ def test_eol_unusable_name_makes_no_request():
 def test_eol_failure_modes_raise_lookup_failed(handler):
     with pytest.raises(LookupFailed):
         client_for(EndOfLifeClient, handler, clock=CLOCK).lookup("python", "3.9.1")
+
+
+# ------------------------------------------------- truncation and outage kinds
+
+def _records(n):
+    return [VulnRecord(id=f"CVE-2024-{i:05d}", source="OSV") for i in range(n)]
+
+
+def test_exactly_500_vulnerabilities_are_kept_without_a_flag():
+    [c] = run([comp()], FakeVuln(_records(500)))
+    assert len(c.vulnerabilities) == 500 and "vulns_truncated" not in c.unknown_fields
+
+
+def test_vulnerabilities_beyond_500_are_dropped_with_a_flag():
+    [c] = run([comp()], FakeVuln(_records(501)))
+    assert [v.id for v in c.vulnerabilities] == [f"CVE-2024-{i:05d}" for i in range(500)]
+    flag = c.unknown_fields["vulns_truncated"]
+    assert flag.reason == Reason.unknown and flag.justification == (
+        "more than 500 vulnerabilities were found; the rest were not kept")
+    assert c.lookup_status["vuln"] == "ok"
+
+
+def test_the_truncation_flag_clears_when_a_rerun_finds_fewer():
+    [c] = run([comp()], FakeVuln(_records(600)))
+    c.lookup_status["vuln"] = "failed"
+    [again] = run([c], FakeVuln(_records(3)))
+    assert "vulns_truncated" not in again.unknown_fields
+
+
+@pytest.mark.parametrize("status,expected", [(503, ServiceUnavailable), (500, ServiceUnavailable),
+                                             (429, ServiceUnavailable), (400, LookupFailed), (404, LookupFailed)])
+def test_http_status_decides_whether_a_failure_is_an_outage(status, expected):
+    with pytest.raises(LookupFailed) as info:
+        client_for(OsvClient, lambda request: httpx.Response(status)).lookup(PURL, "2.0.0")
+    assert type(info.value) is expected
+
+
+def test_a_transport_error_is_an_outage():
+    def handler(request):
+        raise httpx.ConnectTimeout("x")
+    with pytest.raises(ServiceUnavailable):
+        client_for(OsvClient, handler).lookup(PURL, "2.0.0")
+
+
+def test_a_malformed_body_is_not_an_outage():
+    with pytest.raises(LookupFailed) as info:
+        client_for(OsvClient, lambda request: httpx.Response(200, content=b"not json")).lookup(PURL, "2.0.0")
+    assert type(info.value) is LookupFailed

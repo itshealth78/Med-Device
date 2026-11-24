@@ -14,6 +14,9 @@ _NO_IDENTIFIER = "no package identifier available for vulnerability lookup"
 _IDS_DROPPED = ("vulnerability identifier(s) from the lookup service did not match "
                 "the expected format and were discarded")
 _VERSION_DIFFERS = "purl version differs from component version; results are for the component version"
+MAX_VULNS_PER_COMPONENT = 500
+_TRUNCATED = (f"more than {MAX_VULNS_PER_COMPONENT} vulnerabilities were found; "
+              "the rest were not kept")
 _NO_PRODUCT = "no known product mapping for support status"
 
 # purl types of language libraries: a name match against endoflife.date products would be a coincidence
@@ -102,6 +105,7 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
         c.lookup_status["vuln"] = "failed"
         return
     dropped = 0
+    truncated = False
     complete = True
     known = {v.id: i for i, v in enumerate(c.vulnerabilities)}
     for record in records:
@@ -120,6 +124,8 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
             c.vulnerabilities[known[record.id]] = new.model_copy(
                 update={"customer_rationale": old.customer_rationale,
                         "in_kev": in_kev or old.in_kev})
+        elif len(c.vulnerabilities) >= MAX_VULNS_PER_COMPONENT:
+            truncated = True  # memory and result size must not grow with a hostile or noisy feed
         else:
             known[record.id] = len(c.vulnerabilities)
             c.vulnerabilities.append(new)
@@ -129,6 +135,10 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
                                                       justification=_VERSION_DIFFERS)
     else:
         c.unknown_fields.pop("vuln_lookup", None)
+    if truncated:
+        c.unknown_fields["vulns_truncated"] = UnknownInfo(reason=Reason.unknown, justification=_TRUNCATED)
+    else:
+        c.unknown_fields.pop("vulns_truncated", None)
     if dropped:
         c.unknown_fields["vuln_ids_dropped"] = UnknownInfo(
             reason=Reason.unknown, justification=f"{dropped} {_IDS_DROPPED}")

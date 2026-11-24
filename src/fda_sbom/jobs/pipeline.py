@@ -1,8 +1,11 @@
 import dataclasses
+import hashlib
 import json
 import os
+import secrets
 import stat
 from collections.abc import Callable
+from typing import BinaryIO
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -13,7 +16,7 @@ from pydantic import ValidationError
 from fda_sbom import gaps as gaps_module
 from fda_sbom import normalize
 from fda_sbom.enrich import enrich as enrich_module
-from fda_sbom.enrich.clients import KevClient, LookupFailed, SupportClient, VulnClient
+from fda_sbom.enrich.clients import KevClient, LookupFailed, ServiceUnavailable, SupportClient, VulnClient
 from fda_sbom.gaps import Completeness, Gap
 from fda_sbom.inputs import ai_extract, cyclonedx_in, manifests, questionnaire, syft_adapter
 from fda_sbom.inputs.errors import ComponentLimitExceeded, LlmUnavailable, MissingApiKey, ScannerUnavailable, UnsupportedFormat
@@ -21,6 +24,7 @@ from fda_sbom.inputs.llm_clients import LlmClient
 from fda_sbom.inputs.questionnaire import Answer
 from fda_sbom.inputs.sanitize import safe_text
 from fda_sbom.jobs import archive, isolation, review
+from fda_sbom.jobs import store as store_module
 from fda_sbom.jobs.errors import (
     JobBusy,
     JobError,
@@ -44,10 +48,16 @@ RESULT_BLOB = "result.json"
 ANSWERS_BLOB = "answers.json"
 RESULT_VERSION = 1
 SUMMARY_BLOB = "summary.json"
+INVALID_SUMMARY = b"{}"
 MAX_LOAD_BYTES = 32 * 1024 * 1024  # load_result refuses a stored result larger than this
 MAX_ANSWERS = 100
 MAX_UNKNOWN_ID_WARNINGS = 20
-MAX_COMPONENTS = 100_000  # per job, before merging
+# Per job, before merging. A component costs about 1.8 KB of result.json (the component and its
+# typical five gaps): 50,000 give about 90 MB, leaving headroom under the 160 MiB result cap for
+# vulnerabilities. 100,000 minimal components already exceeded the cap.
+MAX_COMPONENTS = 50_000
+EST_COMPONENT_BYTES = 1_800
+EST_VULN_BYTES = 250
 ENRICH_CHUNK = 200  # components per heartbeat while enriching
 MAX_PARSE_BYTES = 20 * 1024 * 1024  # a manifest or SBOM larger than this is never read
 MAX_WALK_ENTRIES = 100_000
@@ -364,6 +374,8 @@ def _parse_document(run: _Run, upload: UploadRecord, path: Path) -> _Parsed:
                                                                        unique=f"u{upload.id}")
     except (LlmUnavailable, MissingApiKey):
         raise _Failed("llm_unavailable") from None
+    if len(components) > run.remaining():  # the extraction (at most 2,000 items) does not fit the job
+        raise _Failed("over_component_limit")
     return _Parsed(components, list(read_warnings) + list(warnings))
 
 
@@ -479,17 +491,21 @@ class _Breaker:
     the run (one breaker per service per run, never shared between runs). Failures reach
     enrich() as a constant LookupFailed, so the components are marked failed, never clean."""
 
-    def __init__(self, threshold: int):
+    def __init__(self, threshold: int, count_all: bool = False):
         self.threshold, self.consecutive, self.tripped = threshold, 0, False
+        self.count_all = count_all  # the KEV feed is one request per run: any failure latches
 
     def call(self, func, *args):
         if self.tripped:
             raise LookupFailed("lookup skipped")
         try:
             result = func(*args)
-        except Exception:  # never keep the text of a client's exception
-            self.consecutive += 1
-            self.tripped = self.consecutive >= self.threshold
+        except Exception as e:  # never keep the text of a client's exception
+            # A deterministic rejection of one request (a plain LookupFailed: a 4xx, an odd
+            # body) says nothing about the service and does not count; an outage does.
+            if self.count_all or not isinstance(e, LookupFailed) or isinstance(e, ServiceUnavailable):
+                self.consecutive += 1
+                self.tripped = self.consecutive >= self.threshold
             raise LookupFailed("lookup failed") from None
         self.consecutive = 0
         return result
@@ -585,7 +601,7 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
     merged, conflicts = _stage("merge", normalize.merge, components)
     del components  # the parsed copies are not needed again: peak memory is what bounds the job size
     guards = (_GuardedVuln(deps.vuln, _Breaker(BREAKER_THRESHOLD)),
-              _GuardedKev(deps.kev, _Breaker(1)),  # a down feed is not retried within the run
+              _GuardedKev(deps.kev, _Breaker(1, count_all=True)),  # a down feed is not retried within the run
               _GuardedSupport(deps.support, _Breaker(BREAKER_THRESHOLD)))
 
     def enrich_in_chunks(pending: list):
@@ -593,11 +609,20 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         # their caches) and let the run heartbeat, and notice being superseded, between chunks.
         # Each chunk's inputs are released as soon as their enriched copies exist.
         out: list[Component] = []
-        for start in range(0, len(pending), ENRICH_CHUNK):
+        vulnerabilities = 0
+        total = len(pending)
+        for start in range(0, total, ENRICH_CHUNK):
             run.beat()
+            # fail before the memory is spent: the result would not fit its cap
+            if total * EST_COMPONENT_BYTES + vulnerabilities * EST_VULN_BYTES > store_module.MAX_RESULT_BYTES:
+                raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
             chunk = pending[start:start + ENRICH_CHUNK]
-            out += enrich_module.enrich(chunk, *guards, deps.today)
+            enriched_chunk = enrich_module.enrich(chunk, *guards, deps.today)
+            vulnerabilities += sum(len(c.vulnerabilities) for c in enriched_chunk)
+            out += enriched_chunk
             pending[start:start + ENRICH_CHUNK] = [None] * len(chunk)
+        if total * EST_COMPONENT_BYTES + vulnerabilities * EST_VULN_BYTES > store_module.MAX_RESULT_BYTES:
+            raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
         return out
     enriched = _stage("enrich", enrich_in_chunks, merged)
     del merged
@@ -637,13 +662,20 @@ def run_pipeline(store: JobStore, job_id: str, owner_id: str, deps: Dependencies
         # leftovers of dead runs (the lock is ours, so nobody owns them); a failure is a warning
         stale_failures = store.clear_stale_work(job_id, owner_id, token)
         result, purgeable = _run(_Run(store, job, deps, token), stale_failures)
-        # Order: result.json first, then its summary. The summary records the result's size, so a
-        # crash or failure between the two writes leaves a pair load_result_summary refuses
-        # (constant error) instead of a summary that quietly describes another run.
-        blob = _dump(result)
+        # The dump is built (and size-checked against the cap) before anything is written. Then:
+        # 1. the summary is INVALIDATED ("{}" is not a summary), 2. result.json is replaced,
+        # 3. the real summary, with the result's sha256 and a per-run id, is written. A crash or
+        # failure after step 1 leaves an invalid summary, which load_result_summary refuses with a
+        # constant error; it can never serve the previous run's summary for the new result, even
+        # when both results have the same byte length. A superseded run is refused at step 1 and
+        # writes nothing. (A write failure between 1 and 3 leaves the old result.json with an
+        # invalid summary until the next run: a refusal, never a wrong answer.)
+        blob = _dump(result, store_module.MAX_RESULT_BYTES)
+        store.write_result(job_id, owner_id, SUMMARY_BLOB, INVALID_SUMMARY, run_token=token)
         store.write_result(job_id, owner_id, RESULT_BLOB, blob, run_token=token)
-        store.write_result(job_id, owner_id, SUMMARY_BLOB, _dump_summary(result, len(blob)), run_token=token)
+        summary = _dump_summary(result, len(blob), hashlib.sha256(blob).hexdigest(), secrets.token_hex(16))
         del blob
+        store.write_result(job_id, owner_id, SUMMARY_BLOB, summary, run_token=token)
         if not job.keep_source:
             store.purge_source_archives(job_id, owner_id, purgeable, run_token=token)
         return result
@@ -664,13 +696,15 @@ class _Stream:
         self.items = items
 
 
-def _put(out: bytearray, value) -> None:
+def _put(out: bytearray, value, limit: int | None = None) -> None:
     if isinstance(value, _Stream):
         out += b"["
         for number, item in enumerate(value.items):
             if number:
                 out += b", "
             out += json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            if limit is not None and len(out) > limit:  # stop at once: never build a result past its cap
+                raise ResultTooLarge(store_module.RESULT_TOO_LARGE)
         out += b"]"
     elif isinstance(value, dict) and any(isinstance(v, (_Stream, dict)) for v in value.values()):
         out += b"{"
@@ -678,13 +712,13 @@ def _put(out: bytearray, value) -> None:
             if number:
                 out += b", "
             out += json.dumps(key).encode() + b": "
-            _put(out, value[key])
+            _put(out, value[key], limit)
         out += b"}"
     else:
         out += json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")
 
 
-def _dump(result: PipelineResult) -> bytearray:
+def _dump(result: PipelineResult, limit: int | None = None) -> bytearray:
     document = result.document.model_dump(mode="json", exclude={"components"})
     document["components"] = _Stream(c.model_dump(mode="json") for c in result.document.components)
     out = bytearray()
@@ -697,7 +731,7 @@ def _dump(result: PipelineResult) -> bytearray:
         "warnings": list(result.warnings),
         "local_patch_notes": list(result.local_patch_notes),
         "outcomes": _outcome_dicts(result.outcomes),
-    })
+    }, limit)
     return out
 
 
@@ -714,15 +748,17 @@ class ResultSummary:
     warnings: tuple[str, ...]
     local_patch_notes: tuple[str, ...]
     outcomes: tuple[UploadOutcome, ...]
+    run_id: str
+    result_sha256: str
 
 
 def _outcome_dicts(outcomes) -> list[dict]:
     return [{**dataclasses.asdict(o), "kind": o.kind.value} for o in outcomes]
 
 
-def _dump_summary(result: PipelineResult, result_size: int) -> bytes:
+def _dump_summary(result: PipelineResult, result_size: int, result_sha256: str, run_id: str) -> bytes:
     return json.dumps({
-        "version": RESULT_VERSION, "result_size": result_size,
+        "version": RESULT_VERSION, "result_size": result_size, "result_sha256": result_sha256, "run_id": run_id,
         "device_name": result.document.device_name, "build_version": result.document.build_version,
         "created": result.document.created.isoformat(),
         "completeness": result.completeness.model_dump(mode="json"),
@@ -742,10 +778,42 @@ def read_result_bytes(store: JobStore, job_id: str, owner_id: str) -> bytes | No
     return store.read_result(job_id, owner_id, RESULT_BLOB)
 
 
-def load_result_summary(store: JobStore, job_id: str, owner_id: str) -> ResultSummary | None:
+@dataclass
+class ResultHandle:
+    """A read-only handle on a stored blob and its size, for streaming it (a download)."""
+    fileobj: BinaryIO
+    size: int
+
+    def close(self) -> None:
+        self.fileobj.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def open_result(store: JobStore, job_id: str, owner_id: str, name: str = RESULT_BLOB) -> ResultHandle | None:
+    """Open a stored blob for streaming (no symlink followed, regular files only); None when
+    absent. read_result_bytes is for small blobs only."""
+    opened = store.open_result(job_id, owner_id, name)
+    return None if opened is None else ResultHandle(*opened)
+
+
+def _sha256_of(handle: ResultHandle) -> str:
+    digest = hashlib.sha256()
+    while chunk := handle.fileobj.read(1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_result_summary(store: JobStore, job_id: str, owner_id: str, *,
+                        verify: bool = False) -> ResultSummary | None:
     """The small part of the last result, without loading its component and gap lists. None if
     there has been no run. ResultUnreadable (constant) when the summary is missing or does not
-    belong to the stored result.json (checked by size)."""
+    belong to the stored result.json (checked by size; with verify=True also by the sha256 of the
+    stored bytes, which reads the whole result: for downloads and finalization, not page renders)."""
     size = store.result_size(job_id, owner_id, RESULT_BLOB)
     if size is None:
         return None
@@ -756,13 +824,22 @@ def load_result_summary(store: JobStore, job_id: str, owner_id: str) -> ResultSu
         data = json.loads(raw)
         if data["version"] != RESULT_VERSION or data["result_size"] != size:
             raise ValueError
-        return ResultSummary(
+        summary = ResultSummary(
             data["device_name"], data["build_version"], datetime.fromisoformat(data["created"]),
             Completeness.model_validate(data["completeness"]), data["component_count"], data["gap_count"],
             data["conflict_count"], tuple(str(w) for w in data["warnings"]),
-            tuple(str(n) for n in data["local_patch_notes"]), tuple(_outcome(o) for o in data["outcomes"]))
+            tuple(str(n) for n in data["local_patch_notes"]), tuple(_outcome(o) for o in data["outcomes"]),
+            str(data["run_id"]), str(data["result_sha256"]))
     except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
         raise ResultUnreadable(NO_SUMMARY) from None
+    if verify:
+        handle = open_result(store, job_id, owner_id)
+        if handle is None:
+            raise ResultUnreadable(NO_SUMMARY)
+        with handle:
+            if handle.size != size or _sha256_of(handle) != summary.result_sha256:
+                raise ResultUnreadable(NO_SUMMARY)
+    return summary
 
 
 def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult | None:
@@ -775,6 +852,8 @@ def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult |
     raw = store.read_result(job_id, owner_id, RESULT_BLOB)
     if raw is None:
         return None
+    if len(raw) > MAX_LOAD_BYTES:  # grew between the size check and the read
+        raise ResultTooLarge(TOO_LARGE_TO_LOAD)
     try:
         data = json.loads(raw)
         if data["version"] != RESULT_VERSION:

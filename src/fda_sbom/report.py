@@ -9,6 +9,7 @@ ABSENCE = "Absence of vulnerability entries for them does not mean none exist."
 PARTIAL_REASONS = {
     "vuln_lookup": "package identifier names a different version than the component",
     "vuln_ids_dropped": "some vulnerability identifiers were dropped as malformed",
+    "vulns_truncated": "more vulnerabilities were found than the 500 kept per component",
 }
 PATCHED_NOTE = "(locally patched component: matching against upstream versions is unreliable)"
 NAME_WITHHELD = "(name withheld: contained credentials or unusable text)"
@@ -54,6 +55,9 @@ KIND_HELP: dict[str, tuple[str, str]] = {
     "vuln_ids_dropped": ("Some vulnerability identifiers were removed as malformed, so the list "
                          "may be incomplete.",
                          "Check the component against the vulnerability sources by hand."),
+    "vulns_truncated": ("The component has more known vulnerabilities than the 500 listed, so the list "
+                        "is incomplete.",
+                        "Check the component against the vulnerability sources by hand."),
     "patched_component": ("The component is patched locally, so matches against upstream "
                           "vulnerability data may be unreliable.",
                           "Review the vulnerability list against your own patches."),
@@ -106,7 +110,7 @@ def _vuln_status(c: Component) -> str:
 def _partial_reasons(c: Component) -> list[str]:
     if c.lookup_status.get("vuln") != "ok":
         return []
-    return [PARTIAL_REASONS[k] for k in ("vuln_lookup", "vuln_ids_dropped") if k in c.unknown_fields]
+    return [PARTIAL_REASONS[k] for k in ("vuln_lookup", "vuln_ids_dropped", "vulns_truncated") if k in c.unknown_fields]
 
 
 def _display(value: str, limit: int = 200) -> str:

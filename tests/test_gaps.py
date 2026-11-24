@@ -201,6 +201,12 @@ def test_vuln_ids_dropped():
     assert kinds(run(clean(unknown_fields={"vuln_ids_dropped": info()}))) == ["vuln_ids_dropped"]
 
 
+def test_vulns_truncated_flag_drives_its_own_gap():
+    gaps = run(clean(unknown_fields={"vulns_truncated": info()}))
+    assert kinds(gaps) == ["vulns_truncated"]
+    assert gaps[0].field == "vulnerabilities" and "500" in gaps[0].message
+
+
 def test_patched_component():
     assert kinds(run(clean(unknown_fields={"upstream_match": info()}))) == ["patched_component"]
 

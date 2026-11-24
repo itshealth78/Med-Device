@@ -717,7 +717,7 @@ def test_credentials_in_build_version_are_scrubbed_in_both_formats():
 STATUSES = {"ok": {"vuln": "ok"}, "failed": {"vuln": "failed"},
             "not_run": {"vuln": "not_run"}, "missing": {}}
 FLAGS = {"none": [], "vuln_lookup": ["vuln_lookup"], "vuln_ids_dropped": ["vuln_ids_dropped"],
-         "both": ["vuln_lookup", "vuln_ids_dropped"]}
+         "vulns_truncated": ["vulns_truncated"], "both": ["vuln_lookup", "vuln_ids_dropped"]}
 CELLS = [(s, f, v) for s in STATUSES for f in FLAGS for v in ("1.0", "unknown")]
 
 

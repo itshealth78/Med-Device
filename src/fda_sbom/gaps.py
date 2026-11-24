@@ -15,6 +15,7 @@ GapKind = Literal[
     "unknown_field",
     "missing_name", "missing_origin", "redacted_value", "identifier_dropped", "hash_dropped",
     "support_not_mapped", "vuln_lookup_unavailable", "vuln_ids_dropped", "patched_component",
+    "vulns_truncated",
 ]
 
 # Report order of kinds within one component.
@@ -22,7 +23,7 @@ KIND_ORDER: tuple[str, ...] = (
     "missing_version", "version_conflict", "missing_name", "missing_identifier",
     "identifier_dropped", "missing_producer", "missing_origin", "hash_dropped",
     "redacted_value", "missing_support", "support_not_mapped", "legacy_no_mitigation",
-    "lookup_failed", "vuln_lookup_unavailable", "vuln_ids_dropped", "patched_component",
+    "lookup_failed", "vuln_lookup_unavailable", "vuln_ids_dropped", "vulns_truncated", "patched_component",
     "ai_unconfirmed", "low_confidence_scan", "unanswered_question", "build_mismatch",
     "unsupported_input", "unknown_field",
 )
@@ -41,6 +42,7 @@ KNOWN_UNKNOWN_FIELD_KINDS: dict[str, str] = {
     "vuln_lookup": "vuln_lookup_unavailable",
     "support_lookup": "support_not_mapped",
     "vuln_ids_dropped": "vuln_ids_dropped",
+    "vulns_truncated": "vulns_truncated",
     "mitigation": "legacy_no_mitigation",
 }
 
@@ -50,7 +52,7 @@ _FIELD_DRIVEN = {"version", "producer", "origin", "mitigation"}
 _FLAG_FIELDS = {
     "name": "name", "identifiers": "identifiers", "hashes": "hashes",
     "upstream_match": "upstream_match", "vuln_lookup": "vuln", "support_lookup": "support",
-    "vuln_ids_dropped": "vulnerabilities",
+    "vuln_ids_dropped": "vulnerabilities", "vulns_truncated": "vulnerabilities",
 }
 
 _MESSAGES: dict[str, str] = {
@@ -71,6 +73,8 @@ _MESSAGES: dict[str, str] = {
     "unknown_field": "An unrecognized unknown-value flag was set on this component.",
     "vuln_lookup_unavailable": "Component is NOT covered by the vulnerability assessment: "
                                "no matching lookup was performed for this component version.",
+    "vulns_truncated": "The component has more known vulnerabilities than the 500 kept; "
+                       "the vulnerability list is incomplete.",
     "vuln_ids_dropped": "Some vulnerability identifiers were dropped as malformed; "
                         "the vulnerability list may be incomplete.",
     "patched_component": "Component is locally patched; matches against upstream "

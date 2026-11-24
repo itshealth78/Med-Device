@@ -344,6 +344,13 @@ def test_ok_with_dropped_ids_is_partly_assessed_with_reason():
     assert CLEAN not in html
 
 
+def test_ok_with_truncated_vulnerabilities_is_partly_assessed_with_reason():
+    flag = {"vulns_truncated": UnknownInfo(reason=Reason.unknown, justification="600 found")}
+    html = render([comp("a", unknown_fields=flag)])
+    assert "partly assessed (more vulnerabilities were found than the 500 kept per component)" in html
+    assert CLEAN not in html
+
+
 def test_partly_assessed_component_still_lists_found_vulnerabilities():
     flag = {"vuln_lookup": UnknownInfo(reason=Reason.unknown, justification="differs")}
     html = render([comp("a", unknown_fields=flag, vulnerabilities=[vuln("CVE-2024-7777")])])

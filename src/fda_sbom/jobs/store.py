@@ -714,6 +714,32 @@ class JobStore:
         return info.st_size
 
     @_guarded
+    def open_result(self, job_id: str, owner_id: str, name: str):
+        """(file object, size) of a stored blob opened read-only without following symlinks, or
+        None when absent. The caller closes it. For streaming a large result without loading it."""
+        _check_id(job_id)
+        name = self._result_name(name)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        path = self._job_dir(job_id) / "results" / name
+        if Path(os.path.realpath(path.parent)) != path.parent:
+            raise JobError(STORAGE)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ResultUnreadable(RESULT_UNREADABLE) from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ResultUnreadable(RESULT_UNREADABLE)
+            return os.fdopen(fd, "rb"), info.st_size
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @_guarded
     def read_result(self, job_id: str, owner_id: str, name: str) -> bytes | None:
         _check_id(job_id)
         name = self._result_name(name)
