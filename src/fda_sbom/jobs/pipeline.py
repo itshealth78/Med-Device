@@ -624,8 +624,6 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
     del components  # the parsed copies are not needed again: peak memory is what bounds the job size
     component_ids = {c.id for c in merged}
     missing = review.unmatched_component_entries(component_ids, overlay)
-    if missing:
-        warnings.append(f"{missing} review entries referred to components no longer present")
     # identity edits (version, identifiers...) go in BEFORE enrichment: the lookups must ask about
     # what the customer corrected, not show vulnerability data of the old version
     merged = _stage("overlay", review.apply_pre_enrich, merged, overlay)
@@ -671,9 +669,11 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
         gaps = gaps_module.analyze(document, conflicts, unanswered_ids, deps.today)
         gaps += [_upload_gap(o) for o in sorted(outcomes, key=lambda o: o.upload_id) if o.status == "failed"]
         resolved = review.apply_gap_resolutions(gaps, overlay)
-        unmatched = review.unmatched_resolutions(component_ids, resolved, overlay)
-        if unmatched:
-            warnings.append(f"{unmatched} review gap justifications referred to gaps no longer present")
+        unmatched = missing + review.unmatched_resolutions(component_ids, resolved, overlay)
+        if unmatched:  # counts only, never an id or a key
+            warnings.append("1 review entry referred to a component or gap that is no longer present."
+                            if unmatched == 1 else
+                            f"{unmatched} review entries referred to components or gaps that are no longer present.")
         return PipelineResult(document, resolved, tuple(conflicts), gaps_module.summarize(document, gaps),
                               tuple(warnings), tuple(patch_notes), tuple(outcomes), overlay.revision)
     return _stage("analyze", assemble), purgeable
@@ -807,8 +807,17 @@ def _outcome(o: dict) -> UploadOutcome:
 
 
 def read_result_bytes(store: JobStore, job_id: str, owner_id: str) -> bytes | None:
-    """The stored result.json exactly as written, for a download: no parsing, no model objects."""
+    """The stored result.json exactly as written: no parsing, no model objects, and NO check
+    against the hash pinned at finalization. Exports and downloads of a finalized job must use
+    open_verified_result or read_verified_result_bytes."""
     return store.read_result(job_id, owner_id, RESULT_BLOB)
+
+
+def read_verified_result_bytes(store: JobStore, job_id: str, owner_id: str) -> bytes:
+    """result.json whose sha256 was verified (against the summary, and the pin once finalized)
+    on the very bytes returned. ResultUnreadable (constant) on any mismatch."""
+    with open_verified_result(store, job_id, owner_id) as handle:
+        return handle.fileobj.read()
 
 
 @dataclass
@@ -882,7 +891,7 @@ def load_result_summary(store: JobStore, job_id: str, owner_id: str, *,
             Completeness.model_validate(data["completeness"]), data["component_count"], data["gap_count"],
             data["conflict_count"], tuple(str(w) for w in data["warnings"]),
             tuple(str(n) for n in data["local_patch_notes"]), tuple(_outcome(o) for o in data["outcomes"]),
-            str(data["run_id"]), str(data["result_sha256"]), data["overlay_revision"])
+            str(data["run_id"]), str(data["result_sha256"]), data.get("overlay_revision", 0))
         if type(summary.overlay_revision) is not int or summary.overlay_revision < 0:
             raise ValueError
     except (ValueError, KeyError, TypeError, ValidationError, RecursionError):
@@ -912,6 +921,9 @@ def load_result(store: JobStore, job_id: str, owner_id: str) -> PipelineResult |
         return None
     if len(raw) > MAX_LOAD_BYTES:  # grew between the size check and the read
         raise ResultTooLarge(TOO_LARGE_TO_LOAD)
+    pinned = store.get_job(job_id, owner_id).finalized_sha256
+    if pinned is not None and hashlib.sha256(raw).hexdigest() != pinned:
+        raise ResultUnreadable(UNREADABLE_RESULT)
     try:
         data = json.loads(raw)
         if data["version"] != RESULT_VERSION:

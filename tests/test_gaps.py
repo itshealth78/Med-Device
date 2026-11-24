@@ -511,3 +511,19 @@ def test_a_confirmed_component_with_another_gap_is_not_verified():
     d = doc(clean(version="unknown", provenance=[prov(Confidence.ai_unconfirmed), confirmation()]))
     comp = summarize(d, analyze(d, [], [], today=TODAY))
     assert (comp.ai_unconfirmed, comp.verified, comp.with_gaps) == (0, 0, 1)
+
+
+def customer_edit():
+    return Provenance(source="customer_edit", detail="licenses", confidence=Confidence.customer_entered)
+
+
+def test_a_customer_edit_does_not_confirm_a_low_confidence_scan():
+    c = clean(provenance=[prov(Confidence.scanned_low), customer_edit()])
+    assert kinds(run(c)) == ["low_confidence_scan"]
+    d = doc(c)
+    comp = summarize(d, analyze(d, [], [], today=TODAY))
+    assert (comp.verified, comp.with_gaps) == (0, 1)
+
+
+def test_a_confirmation_after_an_edit_clears_the_low_confidence_scan():
+    assert run(clean(provenance=[prov(Confidence.scanned_low), customer_edit(), confirmation()])) == []

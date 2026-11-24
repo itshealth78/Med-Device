@@ -423,7 +423,8 @@ class JobStore:
     def finalize_job(self, job_id: str, owner_id: str, validate: Callable[[], str], *,
                      at: datetime | None = None) -> JobRecord:
         """Lock the job for good, in one transaction. `validate` runs under the write lock (no run
-        can start and no review action can land meanwhile) and returns the result sha256 to pin;
+        can start and no review action can land meanwhile) and returns the result sha256 to pin (keep
+        it cheap: other writers wait; expensive verification belongs before the call);
         anything it raises leaves the job open. JobLocked if already finalized, JobBusy during a run."""
         _check_id(job_id)
         with self._conn(write=True) as conn:
@@ -685,6 +686,8 @@ class JobStore:
         unless that run still holds the job lock."""
         _check_id(job_id)
         name = self._result_name(name)
+        if name == OVERLAY_BLOB:  # the review file is written only by update_overlay
+            raise ValueError(BAD_RESULT_NAME)
         with self._conn(write=True) as conn:
             job = self._owned(conn, job_id, owner_id)
             if job["status"] != "open":
@@ -696,6 +699,22 @@ class JobStore:
             if len(data) > MAX_RESULT_BYTES:
                 raise ResultTooLarge(RESULT_TOO_LARGE)
             self._store_blob(job_id, name, data)
+
+    @_guarded
+    def result_identity(self, job_id: str, owner_id: str, name: str) -> tuple[int, int, int] | None:
+        """(inode, size, mtime_ns) of a stored blob, None when absent: a cheap fingerprint to
+        tell whether it was replaced or rewritten between two points in time."""
+        _check_id(job_id)
+        name = self._result_name(name)
+        with self._conn() as conn:
+            self._owned(conn, job_id, owner_id)
+        try:
+            info = os.lstat(self._job_dir(job_id) / "results" / name)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ResultUnreadable(RESULT_UNREADABLE) from None
+        return info.st_ino, info.st_size, info.st_mtime_ns
 
     def _store_blob(self, job_id: str, name: str, data: bytes | bytearray) -> None:
         """Atomic replace of <job>/results/<name>; the caller holds the write lock."""

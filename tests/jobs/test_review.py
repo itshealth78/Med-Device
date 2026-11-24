@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 
@@ -12,6 +13,7 @@ from fda_sbom.jobs import InputKind, JobBusy, JobError, JobLocked, JobNotFound, 
 from fda_sbom.jobs import store as store_module
 from fda_sbom.jobs.errors import ResultUnreadable
 from fda_sbom.jobs.pipeline import Dependencies, load_result, load_result_summary, run_pipeline
+from fda_sbom.export.cyclonedx_out import to_cyclonedx
 from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, SupportLevel, UnknownInfo
 from fda_sbom.report import render_report
 from test_pipeline import DOC, REQ, TODAY, Clock, FakeKev, FakeLlm, FakeRunner, FakeSupport, FakeVuln
@@ -75,6 +77,11 @@ def seeded(store, job, deps):
 
 def by_id(result, cid):
     return next(c for c in result.document.components if c.id == cid)
+
+
+def put_overlay(store, job, blob):
+    """Write review.json behind the store's back (write_result refuses that name)."""
+    (store._root / job / "results" / "review.json").write_bytes(blob)
 
 
 def overlay(store, job):
@@ -347,8 +354,8 @@ def test_a_resolution_for_a_missing_gap_gives_one_counted_warning(store, job, de
     review.resolve_gap(store, job, "alice", f"missing_version:gone-{CANARY}:version", "x")
     review.resolve_gap(store, job, "alice", "missing_version:other:version", "y")
     result = go(store, job, deps)
-    assert [w for w in result.warnings if "gap" in w and "review" in w] == [
-        "2 review gap justifications referred to gaps no longer present"]
+    assert [w for w in result.warnings if "review" in w] == [
+        "2 review entries referred to components or gaps that are no longer present."]
     assert not any(CANARY in w for w in result.warnings)
 
 
@@ -357,8 +364,8 @@ def test_overlay_entries_for_missing_components_give_one_counted_warning(store, 
     review.confirm_component(store, job, "alice", "ghost")
     review.edit_component(store, job, "alice", "ghost", version="1", licenses=["MIT"])
     result = go(store, job, deps)
-    assert [w for w in result.warnings if "review entries" in w] == [
-        "3 review entries referred to components no longer present"]
+    assert [w for w in result.warnings if "review" in w] == [
+        "3 review entries referred to components or gaps that are no longer present."]
 
 
 def test_a_matching_overlay_produces_no_warning(store, job, deps):
@@ -570,7 +577,7 @@ def test_delete_job_removes_the_overlay(store, job):
 def test_a_corrupt_overlay_fails_the_run_and_keeps_the_previous_result(store, job, deps):
     seeded(store, job, deps)
     before = store.read_result(job, "alice", "result.json")
-    store.write_result(job, "alice", "review.json", b"{not json")
+    put_overlay(store, job, b"{not json")
     with pytest.raises(JobError, match="^review data unreadable$"):
         go(store, job, deps)
     assert store.read_result(job, "alice", "result.json") == before
@@ -586,7 +593,7 @@ def test_a_corrupt_overlay_fails_the_run_and_keeps_the_previous_result(store, jo
     b' "at": "2026-01-01T00:00:00+00:00"}}}',
 ])
 def test_a_structurally_invalid_overlay_is_unreadable(store, job, blob):
-    store.write_result(job, "alice", "review.json", blob)
+    put_overlay(store, job, blob)
     with pytest.raises(JobError, match="^review data unreadable$"):
         review.load_overlay(store, job, "alice")
     with pytest.raises(JobError, match="^review data unreadable$"):
@@ -594,7 +601,7 @@ def test_a_structurally_invalid_overlay_is_unreadable(store, job, blob):
 
 
 def test_an_oversized_overlay_file_is_unreadable_not_loaded(store, job, monkeypatch):
-    store.write_result(job, "alice", "review.json", b"x" * 400)
+    put_overlay(store, job, b"x" * 400)
     monkeypatch.setattr(store_module, "MAX_OVERLAY_BYTES", 300)
     with pytest.raises(JobError, match="^review data unreadable$"):
         review.load_overlay(store, job, "alice")
@@ -770,3 +777,219 @@ def test_a_version_3_database_is_upgraded_and_keeps_its_finalized_jobs(tmp_path,
     conn = sqlite3.connect(data / "jobs.sqlite3")
     assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 4
     conn.close()
+
+
+# ------------------------------------------------ fix round 1: confirmation rule
+
+def _scan_job(store, job, make_deps):
+    store.add_upload(job, "alice", "fw.bin", b"x", InputKind.binary)
+    deps = make_deps(runner=FakeRunner("blob", "1.0"))
+    result = go(store, job, deps)
+    return deps, result, result.document.components[0].id
+
+
+def test_an_unrelated_edit_does_not_confirm_a_low_confidence_scan(store, job, make_deps):
+    deps, first, cid = _scan_job(store, job, make_deps)
+    assert "low_confidence_scan" in {g.kind for g in first.gaps}
+    review.edit_component(store, job, "alice", cid, licenses=["MIT"])
+    second = go(store, job, deps)
+    assert "low_confidence_scan" in {g.kind for g in second.gaps if g.component_id == cid}
+    assert by_id(second, cid).licenses == ["MIT"]
+    assert second.completeness.verified == 0
+
+
+def test_confirming_after_an_edit_removes_the_low_confidence_gap(store, job, make_deps):
+    deps, _, cid = _scan_job(store, job, make_deps)
+    review.edit_component(store, job, "alice", cid, licenses=["MIT"])
+    review.confirm_component(store, job, "alice", cid)
+    second = go(store, job, deps)
+    assert "low_confidence_scan" not in {g.kind for g in second.gaps}
+
+
+def test_an_edited_but_unconfirmed_ai_component_stays_unconfirmed_in_every_output(store, job, deps):
+    store.add_upload(job, "alice", "notes.txt", DOC.encode(), InputKind.document)
+    cid = go(store, job, deps).document.components[0].id
+    review.edit_component(store, job, "alice", cid, licenses=["Apache-2.0"])
+    result = go(store, job, deps)
+    assert [g.kind for g in result.gaps if g.kind == "ai_unconfirmed"] == ["ai_unconfirmed"]
+    assert (result.completeness.ai_unconfirmed, result.completeness.verified) == (1, 0)
+    html = render_report(result.document, list(result.gaps), result.completeness)
+    assert "0 verified of 1 components; 1 AI-extracted, unconfirmed" in html
+    props = {p["name"]: p["value"] for p in to_cyclonedx(result.document, list(result.gaps), "1")["metadata"]["properties"]}
+    assert (props["fda:completeness.ai_unconfirmed"], props["fda:completeness.verified"]) == ("1", "0")
+
+
+# ----------------------------------------------------- fix round 1: hardening
+
+def test_load_result_refuses_a_tampered_result_after_finalize(store, job, deps):
+    seeded(store, job, deps)
+    fin(store, job)
+    assert load_result(store, job, "alice") is not None
+    p = store._root / job / "results" / "result.json"
+    p.write_bytes(p.read_bytes()[:-1] + b" ")
+    with pytest.raises(ResultUnreadable):
+        load_result(store, job, "alice")
+    with pytest.raises(ResultUnreadable):
+        pipeline.read_verified_result_bytes(store, job, "alice")
+
+
+def test_read_verified_result_bytes_returns_the_stored_bytes(store, job, deps):
+    seeded(store, job, deps)
+    assert pipeline.read_verified_result_bytes(store, job, "alice") == store.read_result(job, "alice", "result.json")
+
+
+def test_a_summary_written_before_the_overlay_existed_is_still_readable(store, job, deps):
+    seeded(store, job, deps)
+    p = store._root / job / "results" / "summary.json"
+    data = json.loads(p.read_text())
+    del data["overlay_revision"]
+    p.write_text(json.dumps(data))
+    assert load_result_summary(store, job, "alice").overlay_revision == 0
+    assert fin(store, job).finalized_by == "alice"
+
+
+def test_a_result_swapped_between_the_hash_and_the_transaction_is_refused(store, job, deps, monkeypatch):
+    seeded(store, job, deps)
+    original = pipeline.load_result_summary
+
+    def swap_after_verify(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if kwargs.get("verify"):
+            p = store._root / job / "results" / "result.json"
+            data = p.read_bytes()
+            tmp = p.with_name("swap")
+            tmp.write_bytes(data[:-1] + b" ")
+            tmp.replace(p)  # a new inode, the same size
+        return out
+    monkeypatch.setattr(pipeline, "load_result_summary", swap_after_verify)
+    with pytest.raises(JobError, match="^stored result changed during finalize$"):
+        fin(store, job)
+    assert store.get_job(job, "alice").status == "open"
+
+
+def test_a_review_action_between_the_hash_and_the_transaction_is_refused(store, job, deps, monkeypatch):
+    _, rid, _ = seeded(store, job, deps)
+    original = review.load_overlay
+    calls = []
+
+    def act_after_first_read(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if not calls:
+            calls.append(1)
+            review.confirm_component(store, job, "alice", rid)
+        return out
+    monkeypatch.setattr(review, "load_overlay", act_after_first_read)
+    with pytest.raises(JobError, match="^stored result changed during finalize$"):
+        fin(store, job)
+    assert store.get_job(job, "alice").status == "open"
+
+
+def test_a_slow_hash_does_not_block_other_jobs(store, job, deps, monkeypatch):
+    seeded(store, job, deps)
+    other = store.create_job("alice", "Other", "1")
+    entered = threading.Event()
+    original = pipeline._sha256_of
+
+    def slow(handle):
+        entered.set()
+        threading.Event().wait(1.0)
+        return original(handle)
+    monkeypatch.setattr(pipeline, "_sha256_of", slow)
+    result = []
+    t = threading.Thread(target=lambda: result.append(fin(store, job)))
+    t.start()
+    assert entered.wait(10)
+    started = time.monotonic()
+    store.add_upload(other, "alice", "a.txt", b"x", InputKind.document)
+    assert time.monotonic() - started < 0.2
+    t.join(30)
+    assert result and result[0].finalized_by == "alice"
+
+
+def test_two_concurrent_finalizes_one_wins(store, job, deps):
+    seeded(store, job, deps)
+    outcomes = []
+
+    def attempt():
+        try:
+            outcomes.append(fin(store, job))
+        except JobError as e:
+            outcomes.append(e)
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert sum(isinstance(o, review.FinalizeRecord) for o in outcomes) == 1
+    assert [type(o) for o in outcomes if not isinstance(o, review.FinalizeRecord)] == [JobLocked]
+
+
+def test_a_corrupt_overlay_can_be_reset_and_the_run_then_works(store, job, deps):
+    seeded(store, job, deps)
+    put_overlay(store, job, b"{not json")
+    with pytest.raises(JobError, match="^review data unreadable$"):
+        go(store, job, deps)
+    review.reset_review(store, job, "alice")
+    ov = overlay(store, job)
+    assert dict(ov.confirmed) == {} and ov.revision == 1
+    assert go(store, job, deps).overlay_revision == 1
+
+
+def test_reset_clears_a_healthy_overlay_and_moves_the_revision_forward(store, job, deps):
+    _, rid, _ = seeded(store, job, deps)
+    review.confirm_component(store, job, "alice", rid)
+    review.edit_component(store, job, "alice", rid, licenses=["MIT"])
+    review.reset_review(store, job, "alice")
+    ov = overlay(store, job)
+    assert (dict(ov.confirmed), dict(ov.edits), ov.revision) == ({}, {}, 3)
+
+
+def test_reset_is_refused_after_finalize_and_during_a_run(store, job, deps):
+    seeded(store, job, deps)
+    token = store.begin_run(job, "alice")
+    with pytest.raises(JobBusy):
+        review.reset_review(store, job, "alice")
+    store.end_run(job, "alice", token)
+    fin(store, job)
+    with pytest.raises(JobLocked):
+        review.reset_review(store, job, "alice")
+
+
+def test_after_a_reset_finalize_needs_a_rerun(store, job, deps):
+    _, rid, _ = seeded(store, job, deps)
+    review.confirm_component(store, job, "alice", rid)
+    go(store, job, deps)  # the summary now records revision 1
+    put_overlay(store, job, b"garbage")
+    review.reset_review(store, job, "alice")
+    assert overlay(store, job).revision == 2  # past the stored analysis even though the file was unreadable
+    with pytest.raises(JobError, match="^review changes not yet analyzed$"):
+        fin(store, job)
+    go(store, job, deps)
+    assert fin(store, job).finalized_by == "alice"
+
+
+def test_reset_on_a_foreign_job_is_not_found(store, job):
+    with pytest.raises(JobNotFound):
+        review.reset_review(store, job, "mallory")
+
+
+def test_the_review_file_name_cannot_be_written_through_write_result(store, job):
+    with pytest.raises(ValueError, match="^invalid result name$"):
+        store.write_result(job, "alice", "review.json", b"{}")
+    assert not (store._root / job / "results" / "review.json").exists()
+
+
+def test_editing_support_data_clears_the_support_not_mapped_flag(store, job, deps):
+    first, rid, _ = seeded(store, job, deps)
+    assert f"support_not_mapped:{rid}:support" in {g.key for g in first.gaps}
+    review.edit_component(store, job, "alice", rid, support_level="actively_maintained")
+    result = go(store, job, deps)
+    assert "support_lookup" not in by_id(result, rid).unknown_fields
+    assert f"support_not_mapped:{rid}:support" not in {g.key for g in result.gaps}
+
+
+def test_one_unmatched_entry_uses_the_singular_warning(store, job, deps):
+    seeded(store, job, deps)
+    review.confirm_component(store, job, "alice", "ghost")
+    assert [w for w in go(store, job, deps).warnings if "review" in w] == [
+        "1 review entry referred to a component or gap that is no longer present."]

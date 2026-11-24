@@ -7,6 +7,7 @@ from fda_sbom.jobs.review import (
     edit_component,
     finalize,
     load_overlay,
+    reset_review,
     resolve_gap,
     revert_component_edit,
     unconfirm_component,
@@ -16,4 +17,4 @@ from fda_sbom.jobs.store import InputKind, JobRecord, JobStore, PurgeResult, Upl
 __all__ = ["FinalizeRecord", "InputKind", "JobBusy", "JobError", "JobLocked", "JobNotFound", "JobRecord",
            "JobStore", "Overlay", "PurgeResult", "UnsafeArchive", "UploadRecord", "UploadRejected",
            "clear_gap_resolution", "confirm_component", "edit_component", "finalize", "load_overlay",
-           "resolve_gap", "revert_component_edit", "unconfirm_component"]
+           "reset_review", "resolve_gap", "revert_component_edit", "unconfirm_component"]

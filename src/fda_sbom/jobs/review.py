@@ -9,7 +9,7 @@ from typing import Any, get_args
 from fda_sbom.gaps import CUSTOMER_CONFIRMATION, Gap, GapKind
 from fda_sbom.inputs.sanitize import MAX_INPUT, safe_identifier, scrub
 from fda_sbom.jobs import store as store_module
-from fda_sbom.jobs.errors import JobError
+from fda_sbom.jobs.errors import JobError, JobLocked
 from fda_sbom.jobs.store import JobStore
 from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, SupportLevel, UnknownInfo
 
@@ -19,6 +19,8 @@ from fda_sbom.model import Component, Confidence, Origin, Provenance, Reason, Su
 # an id. No customer-controlled text (justification, edit value, id, field name) ever reaches an
 # exception message or a warning: constant text and counts only.
 
+# The 5 MiB review.json cap (store.MAX_OVERLAY_BYTES) binds before this entry cap for text-heavy
+# edits (about 2,500 mitigations of 2,000 characters); both refuse with the same constant error.
 MAX_ENTRIES = 20_000  # confirmations + edited fields + resolutions per job
 MAX_JUSTIFICATION = 2000  # gap justifications and mitigation text
 MAX_VALUE = 500  # every other edited string
@@ -40,6 +42,7 @@ NO_EDITS = "no edits given"
 NOT_ACKNOWLEDGED = "acknowledgement required"
 NO_ANALYSIS = "no analysis to finalize"
 NOT_ANALYZED = "review changes not yet analyzed"
+CHANGED = "stored result changed during finalize"
 REDACTED_NOTE = "contained credential-shaped text or exceeded the length limit; value altered"
 
 # Applied before enrichment: they change what the vulnerability and support lookups are asked.
@@ -49,8 +52,9 @@ POST_FIELDS = frozenset({"support_level", "end_of_support", "licenses", "device_
 EDIT_FIELDS = PRE_FIELDS | POST_FIELDS
 _TEXT_FIELDS = {"name", "version", "producer"}
 _LIST_FIELDS = {"licenses", "device_functions"}
-# a flag the customer's value replaces: they have now provided it
-_CLEARS_FLAG = {"name", "version", "producer", "origin"}
+# the unknown_fields flag a customer's value replaces: they have now provided it
+_CLEARS_FLAG = {"name": "name", "version": "version", "producer": "producer", "origin": "origin",
+                "support_level": "support_lookup", "end_of_support": "support_lookup"}
 _KINDS = frozenset(get_args(GapKind))
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -398,7 +402,7 @@ def _set_edit(c: Component, name: str, edit: EditValue) -> None:
     else:
         setattr(c, name, value)
     if name in _CLEARS_FLAG:
-        c.unknown_fields.pop(name, None)
+        c.unknown_fields.pop(_CLEARS_FLAG[name], None)
     c.unknown_fields.pop(f"{name}_redacted", None)  # the new value replaces the altered one
     if edit.redacted:
         c.unknown_fields[f"{name}_redacted"] = UnknownInfo(reason=Reason.unknown, justification=REDACTED_NOTE)
@@ -489,6 +493,31 @@ def unmatched_resolutions(component_ids: set[str], gaps: tuple[Gap, ...] | list[
     return count
 
 
+# ---------------------------------------------------------------- reset
+
+def reset_review(store: JobStore, job_id: str, owner_id: str) -> None:
+    """Replace the review state with an empty one: the way out of an unreadable review.json (or a
+    fresh start). Same rules as any action: JobBusy during a run, JobLocked once finalized. The
+    revision becomes max(old revision when readable, revision of the last stored analysis) + 1,
+    so it is always newer than the stored analysis and finalize needs a re-run first."""
+    from fda_sbom.jobs import pipeline  # the pipeline imports this module
+
+    def update(raw: bytes | None) -> bytes:
+        try:
+            floor = _state(raw)["revision"]
+        except JobError:
+            floor = 0
+        try:
+            summary = pipeline.load_result_summary(store, job_id, owner_id)
+            floor = max(floor, summary.overlay_revision if summary else 0)
+        except JobError:
+            pass
+        state = _fresh()
+        state["revision"] = floor + 1
+        return _dumps(state)
+    store.update_overlay(job_id, owner_id, update)
+
+
 # ---------------------------------------------------------------- finalize
 
 def finalize(store: JobStore, job_id: str, user_id: str, *, acknowledged: bool,
@@ -497,20 +526,33 @@ def finalize(store: JobStore, job_id: str, user_id: str, *, acknowledged: bool,
     user's id), `acknowledged` must be True (the tool is a drafting aid and the customer owns the
     submission), the stored result and summary must verify and cover every review action (re-run
     the analysis after editing), and no run may be active. The result's sha256 is pinned in the
-    same transaction that sets finalized_by and finalized_at. The pipeline has no path to this."""
+    same transaction that sets finalized_by and finalized_at. The pipeline has no path to this.
+    The (slow) hash of the result is computed BEFORE the transaction, outside the store's write
+    lock; inside it only cheap checks run: the result file, the summary and the review revision
+    must be exactly what was verified, else JobError("stored result changed during finalize")."""
     from fda_sbom.jobs import pipeline  # the pipeline imports this module
 
     if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError(BAD_USER)
     if acknowledged is not True:
         raise ValueError(NOT_ACKNOWLEDGED)
+    if store.get_job(job_id, user_id).status != "open":  # fail before hashing anything
+        raise JobLocked(store_module.LOCKED)
+    identity = store.result_identity(job_id, user_id, pipeline.RESULT_BLOB)
+    summary = pipeline.load_result_summary(store, job_id, user_id, verify=True)  # slow: no lock held
+    if summary is None:
+        raise JobError(NO_ANALYSIS)
+    revision = load_overlay(store, job_id, user_id).revision
+    if revision > summary.overlay_revision:
+        raise JobError(NOT_ANALYZED)
 
-    def validate() -> str:
-        summary = pipeline.load_result_summary(store, job_id, user_id, verify=True)
-        if summary is None:
-            raise JobError(NO_ANALYSIS)
-        if load_overlay(store, job_id, user_id).revision > summary.overlay_revision:
-            raise JobError(NOT_ANALYZED)
+    def recheck() -> str:
+        now_summary = pipeline.load_result_summary(store, job_id, user_id)
+        if (store.result_identity(job_id, user_id, pipeline.RESULT_BLOB) != identity
+                or now_summary is None or now_summary.run_id != summary.run_id
+                or now_summary.result_sha256 != summary.result_sha256
+                or load_overlay(store, job_id, user_id).revision != revision):
+            raise JobError(CHANGED)
         return summary.result_sha256
-    record = store.finalize_job(job_id, user_id, validate, at=None if now is None else now())
+    record = store.finalize_job(job_id, user_id, recheck, at=None if now is None else now())
     return FinalizeRecord(record.id, record.finalized_by, record.finalized_at, record.finalized_sha256)

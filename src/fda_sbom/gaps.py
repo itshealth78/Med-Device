@@ -98,6 +98,13 @@ _CONFIRMING = {Confidence.verified, Confidence.parsed, Confidence.customer_enter
 CUSTOMER_CONFIRMATION = "customer_confirmation"  # provenance source the customer's confirmation leaves
 
 
+def _confidences(c: Component) -> set[Confidence]:
+    """The confidence levels of a component's provenance, without the customer's own edits: an edit
+    of some other field says nothing about whether an AI or scan finding is right, so only a
+    customer_confirmation entry confirms it."""
+    return {p.confidence for p in c.provenance if p.source != "customer_edit"}
+
+
 def is_confirmed(c: Component) -> bool:
     """The customer confirmed this component: the AI and scan entries stay in its provenance
     (the audit trail shows both) but no longer make it unconfirmed."""
@@ -178,7 +185,7 @@ def _component_gaps(c: Component, conflicted: set[str], today: date) -> list[Gap
     elif vuln_status != "ok" and "vuln_lookup" not in flags:
         add("vuln_lookup_unavailable", "vuln")
 
-    confidences = {p.confidence for p in c.provenance}
+    confidences = _confidences(c)
     confirmed = is_confirmed(c)
     if Confidence.ai_unconfirmed in confidences and not confirmed:
         add("ai_unconfirmed", "confidence", Reason.ai_unconfirmed)
@@ -223,7 +230,7 @@ def summarize(doc: SbomDocument, gaps: list[Gap]) -> Completeness:
         id_counts[c.id] = id_counts.get(c.id, 0) + 1
     duplicates = sum(n for n in id_counts.values() if n > 1)
     for c in doc.components:
-        confidences = {p.confidence for p in c.provenance}
+        confidences = _confidences(c)
         has_gap = c.id in with_gap_ids
         with_gaps += has_gap
         if Confidence.ai_unconfirmed in confidences and not is_confirmed(c):
