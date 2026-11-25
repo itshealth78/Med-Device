@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -32,8 +33,12 @@ class SubprocessRunner:
     runaway scanner cannot exhaust memory; it is read back only if within the cap."""
 
     def run(self, args: list[str], timeout: int) -> str:
-        with tempfile.TemporaryFile() as out:
-            subprocess.run(args, shell=False, check=True, timeout=timeout,
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as out:
+            # Nothing else is inherited: API keys, proxy and registry credentials stay out of the scanner, and
+            # its update check (an outbound call nobody allow-listed) is off.
+            env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": home,
+                   "SYFT_CHECK_FOR_APP_UPDATE": "false"}
+            subprocess.run(args, shell=False, check=True, timeout=timeout, env=env,
                            stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
             if out.tell() > MAX_OUTPUT_BYTES:
                 raise ScannerUnavailable("scanner output too large")

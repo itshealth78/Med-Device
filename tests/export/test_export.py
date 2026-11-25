@@ -19,7 +19,6 @@ from fda_sbom.model import (
     Component,
     Confidence,
     Hash,
-    Vulnerability,
     Origin,
     Provenance,
     Reason,

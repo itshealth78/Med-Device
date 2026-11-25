@@ -1,4 +1,5 @@
 import json
+import tempfile
 import subprocess
 from pathlib import Path
 
@@ -109,3 +110,17 @@ def test_default_timeout_is_300_seconds(tmp_path):
     runner = FakeRunner()
     scan_with_syft(tmp_path / "fw.bin", "binary", runner)
     assert runner.calls[0][1] == 300
+
+
+def test_the_scanner_gets_only_path_a_temp_home_and_the_update_check_off(monkeypatch, tmp_path):
+    import shutil
+    from fda_sbom.inputs.syft_adapter import SubprocessRunner
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "CANARY-key")
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:CANARY-pass@proxy")
+    monkeypatch.setenv("DOCKER_CONFIG", "/home/x/.docker")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    out = SubprocessRunner().run([shutil.which("env") or "/usr/bin/env"], 10)
+    env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    assert set(env) == {"PATH", "HOME", "SYFT_CHECK_FOR_APP_UPDATE"} and "CANARY" not in out
+    assert env["PATH"] == "/usr/bin:/bin" and env["SYFT_CHECK_FOR_APP_UPDATE"] == "false"
+    assert env["HOME"].startswith(tempfile.gettempdir()) and not Path(env["HOME"]).exists()  # removed afterwards
