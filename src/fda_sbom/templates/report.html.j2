@@ -29,6 +29,7 @@ th{background:#eee}
 <h2>1. Summary</h2>
 <p>{{ done.verified }} verified of {{ done.total }} components; {{ done.ai_unconfirmed }} AI-extracted, unconfirmed; {{ done.with_gaps }} with gaps; {{ done.gap_count }} open gaps{% if done.duplicate_ids %}; {{ done.duplicate_ids }} components share a duplicate id{% endif %}.</p>
 <p><strong>How to read this report.</strong> This report is a drafting aid. It lists what the software found, what it could not find, and where a person must supply or confirm information. The manufacturer owns risk acceptance and the submission, and must review every entry before using it.</p>
+<p>{{ osv_note }}</p>
 {% if warning %}
 <div class="warn" role="note">
 <p><strong>{{ warning }}</strong></p>
@@ -134,6 +135,10 @@ th{background:#eee}
 <p>No lookup completed, so no data source was used.</p>
 {% endif %}
 <p>Continuous monitoring after submission is not performed by this draft. The manufacturer must monitor new vulnerabilities and support changes itself.</p>
+</section>
+<section id="configuration-management">
+<h2>7. Configuration management and labeling</h2>
+<p>{{ config_mgmt }}</p>
 </section>
 </main>
 <footer>

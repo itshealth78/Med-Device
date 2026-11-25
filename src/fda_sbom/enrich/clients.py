@@ -128,6 +128,22 @@ def split_purl_version(purl: str) -> tuple[str, str | None]:
     return head + sep + name, unquote(version)
 
 
+_DISTRO_PURL_TYPES = ("deb", "apk", "rpm")  # OSV needs the distro release to pick the advisory feed
+_DISTRO_VALUE = re.compile(r"[A-Za-z0-9._%~+-]{1,64}")
+
+
+def osv_purl(identifier: str) -> str:
+    """The purl as sent to OSV: no version, qualifiers or subpath, except the `distro` qualifier of a
+    deb/apk/rpm purl (the one qualifier that selects the advisory feed)."""
+    base = split_purl_version(identifier)[0]
+    if base[4:].split("/", 1)[0].lower() in _DISTRO_PURL_TYPES:
+        for pair in identifier.split("#", 1)[0].partition("?")[2].split("&"):
+            key, _, value = pair.partition("=")
+            if key.lower() == "distro" and _DISTRO_VALUE.fullmatch(value):
+                return f"{base}?distro={value}"
+    return base
+
+
 class OsvClient:
     """OSV.dev: POST /v1/query. Always the component's version with a versionless purl
     (OSV rejects a versioned purl combined with a version field)."""
@@ -136,7 +152,7 @@ class OsvClient:
         self._http = _make_http(transport)
 
     def lookup(self, identifier: str, version: str) -> list[VulnRecord]:
-        body: dict[str, Any] = {"package": {"purl": split_purl_version(identifier)[0]},
+        body: dict[str, Any] = {"package": {"purl": osv_purl(identifier)},
                                 "version": version}
         data = _fetch_json(self._http, "POST", OSV_URL, OSV_HOST, payload=body)
         if not isinstance(data, dict):

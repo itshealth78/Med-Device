@@ -18,6 +18,10 @@ IDENTIFIER_WITHHELD = "(identifier withheld)"
 LIST_LIMIT = 50
 SOURCES = "OSV, CISA KEV"
 SUPPORT_SOURCE = "endoflife.date"
+OSV_NOTE = "OSV covers public package registries; private or internal packages are not covered."
+CONFIG_MGMT = ("The manufacturer maintains this SBOM under its own configuration management process, updates it "
+               "for each build and release and whenever new vulnerability information appears, and makes it "
+               "available as required for labeling. This draft does not do any of this for you.")
 
 # kind -> (what it means, what the customer should do). Every GapKind needs an entry.
 KIND_HELP: dict[str, tuple[str, str]] = {
@@ -215,7 +219,7 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
 
     return _env.get_template("report.html.j2").render(
         device=_text(doc.device_name), build=_text(doc.build_version, 1024), created=created,
-        draft=DRAFT_SENTENCE, done=completeness, rows=rows, groups=groups,
+        draft=DRAFT_SENTENCE, osv_note=OSV_NOTE, config_mgmt=CONFIG_MGMT, done=completeness, rows=rows, groups=groups,
         not_covered=not_covered, partly=partly, list_limit=LIST_LIMIT, warning=warning, any_ok=any_ok,
         sources=sources, vuln_sources=SOURCES, patched_note=PATCHED_NOTE,
         earliest=min(vuln_dates).isoformat() if vuln_dates else "",

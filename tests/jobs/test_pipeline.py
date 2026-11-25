@@ -557,15 +557,20 @@ def test_save_answers_on_a_finalized_job_is_locked(store, job):
 
 # ----------------------------------------------------- enrichment and gaps
 
+def pypi_sbom() -> bytes:
+    """The sample SBOM with registry purls: OSV is only asked about package types it covers."""
+    return (FIXTURES / "sample.cdx.json").read_bytes().replace(b"pkg:generic/", b"pkg:pypi/")
+
+
 def test_enrichment_failure_marks_lookup_failed_and_gaps(store, job, make_deps):
-    add(store, job, "sample.cdx.json", (FIXTURES / "sample.cdx.json").read_bytes(), InputKind.existing_sbom)
+    add(store, job, "sample.cdx.json", pypi_sbom(), InputKind.existing_sbom)
     result = run(store, job, make_deps(vuln=FakeVuln(fail=True), support=FakeSupport(fail=True)))
     assert all(c.lookup_status["vuln"] == "failed" for c in result.document.components)
     assert any(g.kind == "lookup_failed" and g.field == "vuln" for g in result.gaps)
 
 
 def test_vulnerabilities_from_the_client_are_attached(store, job, make_deps):
-    add(store, job, "sample.cdx.json", (FIXTURES / "sample.cdx.json").read_bytes(), InputKind.existing_sbom)
+    add(store, job, "sample.cdx.json", pypi_sbom(), InputKind.existing_sbom)
     record = VulnRecord(id="CVE-2024-0001", source="osv", aliases=[])
     result = run(store, job, make_deps(vuln=FakeVuln([record])))
     assert all(c.lookup_status["vuln"] == "ok" for c in result.document.components if c.identifiers)
@@ -1669,7 +1674,7 @@ def test_a_component_with_600_vulnerabilities_keeps_500_flags_it_and_has_a_gap(s
     class Noisy:
         def lookup(self, identifier, version):
             return [VulnRecord(id=f"CVE-2024-{i:05d}", source="osv", aliases=[]) for i in range(600)]
-    add(store, job, "s.json", (FIXTURES / "sample.cdx.json").read_bytes(), InputKind.existing_sbom)
+    add(store, job, "s.json", pypi_sbom(), InputKind.existing_sbom)
     result = run(store, job, make_deps(vuln=Noisy()))
     comp = next(c for c in result.document.components if c.name == "openssl")
     assert len(comp.vulnerabilities) == 500 and "vulns_truncated" in comp.unknown_fields

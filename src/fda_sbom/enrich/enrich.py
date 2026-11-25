@@ -16,11 +16,20 @@ _IDS_DROPPED = ("vulnerability identifier(s) from the lookup service did not mat
 _VERSION_DIFFERS = "purl version differs from component version; results are for the component version"
 _TRUNCATED = (f"more than {MAX_VULNS_PER_COMPONENT} vulnerabilities were found; "
               "the rest were not kept")
+_NO_OSV_DATA = "OSV has no data for this package type"
 _NO_PRODUCT = "no known product mapping for support status"
 
 # purl types of language libraries: a name match against endoflife.date products would be a coincidence
 _LIBRARY_PURL_TYPES = {"npm", "pypi", "cargo", "maven", "golang", "nuget", "gem", "composer",
                        "cocoapods", "hex", "pub"}
+
+
+# purl types OSV answers for, from the ecosystems on https://google.github.io/osv.dev/data/ (PyPI, npm, Maven,
+# crates.io, Go, NuGet, RubyGems, Packagist, Hex, Pub). OSV also lists distro ecosystems (Debian, Alpine, Red Hat):
+# those purl types only count with a `distro` qualifier, since the distro release picks the advisory feed.
+# Any other type (generic, github, ...) gets an empty answer from OSV that must never read as "no vulnerabilities".
+_OSV_PURL_TYPES = frozenset({"pypi", "npm", "maven", "cargo", "golang", "nuget", "gem", "composer", "hex", "pub"})
+_OSV_DISTRO_PURL_TYPES = frozenset({"deb", "apk", "rpm"})
 
 
 def _is_purl(identifier: str) -> bool:
@@ -34,9 +43,25 @@ def _support_allowed(c: Component) -> bool:
     return support_slug(c.name) is not None
 
 
-def _purl(component: Component) -> str | None:
-    # OSV needs an ecosystem, which only a purl carries; CPEs and names are never guessed into one.
-    return next((i for i in component.identifiers if _is_purl(i)), None)
+def _osv_covers(purl: str) -> bool:
+    rest = purl[4:].split("#", 1)[0]
+    kind = rest.split("/", 1)[0].lower()
+    if kind in _OSV_PURL_TYPES:
+        return True
+    if kind in _OSV_DISTRO_PURL_TYPES:
+        query = rest.partition("?")[2]
+        return any(pair.partition("=")[0].lower() == "distro" and pair.partition("=")[2]
+                   for pair in query.split("&"))
+    return False
+
+
+def _purls(component: Component) -> list[str]:
+    return [i for i in component.identifiers if _is_purl(i)]
+
+
+def _osv_purl(component: Component) -> str | None:
+    # OSV needs an ecosystem, which only a purl of a covered type carries; CPEs and names are never guessed.
+    return next((p for p in _purls(component) if _osv_covers(p)), None)
 
 
 def enrich(components: list[Component], vuln: VulnClient, kev: KevClient,
@@ -92,11 +117,11 @@ def _enrich_support(c: Component, support: SupportClient) -> None:
 
 
 def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> None:
-    purl = _purl(c)
-    if purl is None:
+    purl = _osv_purl(c)
+    if purl is None:  # nothing OSV can answer for: not covered, and never an empty "clean" success
         c.lookup_status["vuln"] = "not_run"
-        c.unknown_fields["vuln_lookup"] = UnknownInfo(reason=Reason.unknown,
-                                                      justification=_NO_IDENTIFIER)
+        c.unknown_fields["vuln_lookup"] = UnknownInfo(
+            reason=Reason.unknown, justification=_NO_OSV_DATA if _purls(c) else _NO_IDENTIFIER)
         return
     try:
         records = vuln.lookup(purl, c.version)

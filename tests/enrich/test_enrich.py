@@ -20,7 +20,7 @@ from fda_sbom.enrich.enrich import enrich
 from fda_sbom.model import Component, Reason, SupportLevel, UnknownInfo, Vulnerability
 
 TODAY = date(2026, 11, 23)
-PURL = "pkg:generic/openssl"
+PURL = "pkg:deb/debian/openssl?distro=debian-12"  # a type OSV answers for (with its distro) that endoflife.date may also map
 
 
 class FakeVuln:
@@ -154,7 +154,7 @@ class Boom:
 
 
 def test_unexpected_client_exception_fails_only_that_component():
-    bad = comp(name="bad", identifiers=["pkg:generic/bad"])
+    bad = comp(name="bad", identifiers=["pkg:pypi/bad"])
     out = run([bad, comp()], Boom(), support=FakeSupport(fail=True))
     assert out[0].lookup_status["vuln"] == "failed"
     assert out[1].lookup_status == {"vuln": "ok", "support": "failed"}
@@ -163,12 +163,12 @@ def test_unexpected_client_exception_fails_only_that_component():
 
 def test_purl_version_mismatch_flagged_and_match_not():
     vuln = FakeVuln()
-    [c] = run([comp(identifiers=["pkg:generic/openssl@2.0.1"])], vuln)
-    assert vuln.calls == [("pkg:generic/openssl@2.0.1", "2.0.0")]
+    [c] = run([comp(identifiers=["pkg:pypi/openssl@2.0.1"])], vuln)
+    assert vuln.calls == [("pkg:pypi/openssl@2.0.1", "2.0.0")]
     assert c.unknown_fields["vuln_lookup"] == UnknownInfo(
         reason=Reason.unknown,
         justification="purl version differs from component version; results are for the component version")
-    [c] = run([comp(identifiers=["pkg:generic/openssl@2.0.0"])])
+    [c] = run([comp(identifiers=["pkg:pypi/openssl@2.0.0"])])
     assert "vuln_lookup" not in c.unknown_fields
     [c] = run([comp()])
     assert "vuln_lookup" not in c.unknown_fields
@@ -284,6 +284,9 @@ def test_osv_request_privacy_and_parse():
     ("pkg:pypi/foo@1.2.4", "pkg:pypi/foo"),
     ("pkg:pypi/foo", "pkg:pypi/foo"),
     ("pkg:pypi/foo?arch=x86", "pkg:pypi/foo"),
+    ("pkg:deb/debian/curl@7.88?arch=amd64&distro=debian-12", "pkg:deb/debian/curl?distro=debian-12"),
+    ("pkg:apk/alpine/curl@8.0?distro=alpine-3.18#x", "pkg:apk/alpine/curl?distro=alpine-3.18"),
+    ("pkg:pypi/foo?distro=debian-12", "pkg:pypi/foo"),  # distro only means something for distro types
 ])
 def test_osv_always_sends_versionless_purl_and_component_version(purl, sent):
     seen = []
