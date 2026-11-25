@@ -91,6 +91,16 @@ def _licenses(c: Component) -> list[dict]:
     return out
 
 
+def _gap_props(g: Gap, component_id: str | None = None) -> list[dict]:
+    """`fda:gap` for every gap. A gap the customer resolved is STILL listed (a resolution never removes one);
+    it additionally gets `fda:gap.resolved` (the same gap value) and `fda:gap.justification` ("<gap value>: text")."""
+    value = doc_gap_value(g.kind, g.field, component_id)
+    out = [_prop("fda:gap", value)]
+    if g.justification.strip():
+        out += [_prop("fda:gap.resolved", value), _prop("fda:gap.justification", f"{value}: {g.justification}")]
+    return out
+
+
 def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
               orphan_gaps: list[Gap], refs: list[str]) -> dict:
     sources = sorted({p.source for c in doc.components for p in c.provenance})
@@ -138,9 +148,9 @@ def _metadata(doc: SbomDocument, gaps: list[Gap], tool_version: str,
         properties.append(_prop("fda:generation_context.declared", doc.generation_context))
     for g in gaps:
         if g.component_id is None:
-            properties.append(_prop("fda:gap", doc_gap_value(g.kind, g.field)))
+            properties.extend(_gap_props(g))
     for g in orphan_gaps:
-        properties.append(_prop("fda:gap", doc_gap_value(g.kind, g.field, g.component_id)))
+        properties.extend(_gap_props(g, g.component_id))
     meta: dict = {
         "timestamp": utc_iso(doc.created),
         "tools": {"components": [{"type": "application", "name": TOOL_NAME,
@@ -207,10 +217,14 @@ def _component(c: Component, ref: str, id_to_ref: dict[str, str],
         props.append(_prop(f"fda:lookup_status.{key}", c.lookup_status[key]))
     props.extend(_prop("fda:device_function", f) for f in c.device_functions)
     for key, info in c.unknown_fields.items():
+        if key == "mitigation" and info.justification.strip():  # the customer's own text is not an unknown
+            props.append(_prop("fda:mitigation", info.justification))
+            continue
         props.append(_prop(f"fda:unknown.{key}", f"{info.reason.value}: {info.justification}"))
     props.extend(_prop("fda:unknown.depends_on", d) for d in c.depends_on
                  if d not in id_to_ref)
-    props.extend(_prop("fda:gap", doc_gap_value(g.kind, g.field)) for g in gaps)
+    for g in gaps:
+        props.extend(_gap_props(g))
     if coverage != "covered":  # no marker for covered: nothing reads "assessed, none found"
         props.append(_prop("fda:vuln_assessment.state", coverage))
     out["properties"] = _unique(props)

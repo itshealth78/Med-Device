@@ -145,3 +145,25 @@ def test_an_overlong_author_is_a_constant_error_that_is_not_reflected(app):
     r = client.post("/jobs", data={"csrf": token, "device_name": "Pump", "build_version": "1", "author": canary})
     assert r.status_code == 400 and canary not in r.text and "200 characters or fewer" in r.text
     assert client.post("/jobs", data={"csrf": token, "device_name": "Pump", "author": "A" * 200}).status_code == 303
+
+
+# ------------------------------------------------------------------- S2, S3
+
+def test_review_decisions_reach_the_downloaded_cyclonedx(app):
+    from urllib.parse import quote
+    client = signed_in(app)
+    job = new_job(client)
+    upload(client, job, "requirements.txt", b"flask==3.0.0\n")
+    run_and_wait(app, client, job)
+    token = token_of(client, job)
+    key = quote("missing_producer:flask:producer", safe="")
+    assert post(client, f"/jobs/{job}/gaps/{key}", token, justification="Pallets Projects").status_code == 303
+    assert post(client, f"/jobs/{job}/components/flask/edit", token,
+                mitigation="Upgrade to 3.1 planned").status_code == 303
+    run_and_wait(app, client, job)
+    bom = json.loads(client.get(f"/jobs/{job}/download/cyclonedx").text)
+    props = [(p["name"], p["value"]) for p in bom["components"][0]["properties"]]
+    assert ("fda:mitigation", "Upgrade to 3.1 planned") in props
+    assert ("fda:gap.justification", "missing_producer:producer: Pallets Projects") in props
+    assert ("fda:gap", "missing_producer:producer") in props
+    assert not any(n == "fda:unknown.mitigation" for n, _ in props)

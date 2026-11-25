@@ -301,7 +301,7 @@ def test_every_component_field_unknown_and_gap_is_present():
     assert prop(out, "fda:lookup_status.vuln") == ["ok"]
     assert prop(out, "fda:lookup_status.support") == ["failed"]
     assert prop(out, "fda:device_function") == ["infusion control", "alarm"]
-    assert prop(out, "fda:unknown.mitigation") == ["unknown: none"]
+    assert prop(out, "fda:mitigation") == ["none"] and prop(out, "fda:unknown.mitigation") == []
     assert {v for v in prop(out, "fda:gap")} == {
         f"{g.kind}:{g.field}" for g in gaps if g.component_id == "full"}
     assert bom["dependencies"][1] == {"ref": "full", "dependsOn": ["other"]}
@@ -825,3 +825,59 @@ def test_report_and_exporter_agree_on_not_covered_and_partly_covered_sets():
     assert report_not == set(prop(meta, "fda:vuln_assessment.not_covered_ref"))
     assert report_partly == set(prop(meta, "fda:vuln_assessment.partly_covered_ref"))
     assert report_not and report_partly
+
+
+# ------------------------------------------------ final review: mitigation and resolved gaps
+
+def test_customer_mitigation_is_a_mitigation_not_an_unknown():
+    mit = {"mitigation": UnknownInfo(reason=Reason.unknown, justification="Upgrade to 3.0 planned for Q3")}
+    doc = make_doc([comp("a", unknown_fields=mit), comp("b")])
+    bom, _ = export(doc)
+    a, b = bom["components"]
+    assert prop(a, "fda:mitigation") == ["Upgrade to 3.0 planned for Q3"]
+    assert prop(a, "fda:unknown.mitigation") == [] and prop(b, "fda:mitigation") == []
+    assert validate_cdx(bom) is None
+    d = to_spdx(doc)
+    assert "mitigation: Upgrade to 3.0 planned for Q3" in d["packages"][1]["comment"]
+    assert "unknown mitigation" not in d["packages"][1]["comment"]
+    assert spdx_messages(d) == []
+
+
+def test_an_empty_mitigation_stays_unknown():
+    mit = {"mitigation": UnknownInfo(reason=Reason.unknown, justification="  ")}
+    bom, _ = export(make_doc([comp("a", unknown_fields=mit)]))
+    assert prop(bom["components"][0], "fda:mitigation") == []
+    assert len(prop(bom["components"][0], "fda:unknown.mitigation")) == 1
+
+
+def test_resolved_gaps_stay_listed_and_carry_their_justification():
+    doc = make_doc([comp("a", producer=None)])
+    gaps = [g.model_copy(update={"justification": "Supplier is the Pallets project"}) if g.kind == "missing_producer"
+            else g for g in analyze(doc, [], ["q1"], today=date(2026, 11, 23))]
+    assert any(g.kind == "missing_producer" and g.justification for g in gaps)
+    bom = to_cyclonedx(doc, gaps, "0.1.0")
+    a = bom["components"][0]
+    assert "missing_producer:producer" in prop(a, "fda:gap")  # still listed
+    assert prop(a, "fda:gap.resolved") == ["missing_producer:producer"]
+    assert prop(a, "fda:gap.justification") == ["missing_producer:producer: Supplier is the Pallets project"]
+    assert prop(a, "fda:gap.resolved").count("missing_producer:producer") == 1
+    assert validate_cdx(bom) is None
+    d = to_spdx(doc, gaps)
+    assert "gap resolved by the customer, missing_producer:producer: Supplier is the Pallets project" in \
+        d["packages"][1]["comment"]
+    assert spdx_messages(d) == []
+
+
+def test_unresolved_gaps_have_no_resolution_properties_and_document_level_ones_are_carried():
+    doc = make_doc([comp("a")])
+    plain = Gap(component_id=None, field="q1", kind="unanswered_question", message="m")
+    done = plain.model_copy(update={"justification": "Not applicable here"})
+    bom = to_cyclonedx(doc, [plain], "0.1.0")
+    assert prop(bom["metadata"], "fda:gap.resolved") == []
+    bom = to_cyclonedx(doc, [done], "0.1.0")
+    assert prop(bom["metadata"], "fda:gap") == ["unanswered_question:q1"]
+    assert prop(bom["metadata"], "fda:gap.justification") == ["unanswered_question:q1: Not applicable here"]
+    assert validate_cdx(bom) is None
+    d = to_spdx(doc, [done])
+    assert "Gap resolved by the customer, unanswered_question:q1: Not applicable here" in d["comment"]
+    assert spdx_messages(d) == []

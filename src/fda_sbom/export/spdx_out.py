@@ -67,7 +67,7 @@ def _external_refs(extra_source: list[str]) -> tuple[list[dict], list[str]]:
     return refs, rest
 
 
-def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
+def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str], resolved: list[Gap] | None = None) -> dict:
     notes: list[str] = []
     pkg: dict = {
         "SPDXID": spdx_id,
@@ -109,9 +109,14 @@ def _package(c: Component, spdx_id: str, id_to_spdx: dict[str, str]) -> dict:
         notes.append(f"end_of_support={c.end_of_support.isoformat()}")
     notes.append(f"origin={c.origin.value}")
     for key, info in c.unknown_fields.items():
+        if key == "mitigation" and info.justification.strip():  # the customer's own text is not an unknown
+            notes.append(f"mitigation: {one_line(info.justification)}")
+            continue
         notes.append(f"unknown {one_line(key)}: {info.reason.value}: {one_line(info.justification)}")
     notes.extend(f"depends_on unresolved: {one_line(d)}" for d in c.depends_on
                  if d not in id_to_spdx)
+    notes.extend(f"gap resolved by the customer, {g.kind}:{g.field}: {one_line(g.justification)}"
+                 for g in resolved or [])
     pkg["comment"] = "; ".join(notes)
     return pkg
 
@@ -143,7 +148,13 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
     for c, spdx_id in zip(doc.components, ids):
         id_to_spdx.setdefault(c.id, spdx_id)
 
-    packages = [_root(doc)] + [_package(c, i, id_to_spdx) for c, i in zip(doc.components, ids)]
+    resolved_gaps = [g for g in gaps or [] if g.justification.strip()]  # a resolution never removes the gap
+    by_component: dict[str, list[Gap]] = {}
+    for g in resolved_gaps:
+        if g.component_id is not None:
+            by_component.setdefault(g.component_id, []).append(g)
+    packages = [_root(doc)] + [_package(c, i, id_to_spdx, by_component.get(c.id))
+                               for c, i in zip(doc.components, ids)]
     relationships = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
                       "relatedSpdxElement": ROOT_ID}]
     edges: list[dict] = []
@@ -165,6 +176,11 @@ def to_spdx(doc: SbomDocument, gaps: list[Gap] | None = None) -> dict:
         creators.append(f"Organization: {author}")
     incomplete = sum(vuln_coverage(c) != "covered" for c in doc.components)
     comment = DRAFT_NOTICE
+    known = {c.id for c in doc.components}
+    for g in resolved_gaps:  # document-level gaps and gaps of components not in the document
+        if g.component_id is None or g.component_id not in known:
+            where = "" if g.component_id is None else f"@{one_line(g.component_id)}"
+            comment += f" Gap resolved by the customer, {g.kind}:{g.field}{where}: {one_line(g.justification)}"
     doc_out = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
