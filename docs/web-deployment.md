@@ -109,3 +109,16 @@ Environment for LLM extraction (not read at all unless `FDA_SBOM_LLM_EXTRACTION=
 An API key alone does not enable extraction: the operator opt-in is required. When enabled, the upload form tells
 customers that `document` files are sent to the named provider; when disabled it says documents are not read.
 Operators remain responsible for their own agreement with the provider.
+
+## Retention
+
+Jobs (uploads, results, review data, finalized ones too) are kept until the customer deletes the job, **unless you
+purge them**: nothing runs by itself. Choose a retention period and schedule the purge, for example a daily
+systemd timer or cron entry running as the service user with the service environment:
+
+    python -m fda_sbom.web.admin purge --older-than 365
+
+It deletes every job at least that many days old (1 to 36500), skips jobs with a live analysis (the next run
+retries them) and prints one line of counts only (`purged N jobs; M failed; K skipped`); exit status 1 when a
+job could not be removed. Without this schedule data stays until the user deletes the job. Tell your customers
+the period you choose.

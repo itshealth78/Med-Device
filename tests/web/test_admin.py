@@ -183,3 +183,49 @@ def test_serve_passes_that_log_config_to_uvicorn(tmp_path, monkeypatch):
     monkeypatch.setattr(serve.uvicorn, "run", lambda app, **kw: calls.append(kw))
     serve.main({"FDA_SBOM_DATA_DIR": str(tmp_path / "d"), "FDA_SBOM_TRUSTED_HOSTS": "example.org"})
     assert calls[0]["log_config"]["loggers"]["fda_sbom.web"]["level"] == "INFO"
+
+
+# ------------------------------------------------------------------ retention
+
+def _jobs(tmp_path):
+    from datetime import datetime, timezone
+    from fda_sbom.jobs import JobStore
+    from fda_sbom.jobs.store import utc_now
+    data = tmp_path / "d"
+    old = JobStore(data, now=lambda: datetime(2020, 1, 1, tzinfo=timezone.utc))
+    stale = old.create_job("alice", "SecretDevice", "1")
+    busy = old.create_job("alice", "BusyDevice", "1")
+    live = JobStore(data, now=utc_now)
+    live.begin_run(busy, "alice")  # a run heard from just now: never purged
+    fresh = live.create_job("alice", "Fresh", "1")
+    return live, stale, busy, fresh, {"FDA_SBOM_DATA_DIR": str(data)}
+
+
+def test_purge_deletes_old_jobs_and_prints_only_counts(tmp_path, capsys):
+    store, stale, busy, fresh, env = _jobs(tmp_path)
+    assert admin.main(["purge", "--older-than", "30"], environ=env) == 0
+    out = capsys.readouterr()
+    assert out.out.strip() == "purged 1 jobs; 0 failed; 1 skipped" and out.err == ""
+    assert "SecretDevice" not in out.out and stale not in out.out
+    assert {j.id for j in store.list_jobs("alice")} == {fresh, busy}
+    assert not (store._root / stale).exists()
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "abc", "", "1.5", "36501", "٣"])
+def test_purge_refuses_a_bad_number_of_days(tmp_path, capsys, days):
+    store, stale, busy, fresh, env = _jobs(tmp_path)
+    assert admin.main(["purge", "--older-than", days], environ=env) == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["days"]
+    assert (store._root / stale).exists()
+
+
+@pytest.mark.parametrize("argv", [["purge"], ["purge", "30"], ["purge", "--older", "30"],
+                                  ["purge", "--older-than", "30", "x"]])
+def test_purge_usage(tmp_path, capsys, argv):
+    assert admin.main(argv, environ={"FDA_SBOM_DATA_DIR": str(tmp_path / "d")}) == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["usage"]
+
+
+def test_purge_without_configuration_is_a_constant_message(capsys):
+    assert admin.main(["purge", "--older-than", "30"], environ={}) == 2
+    assert capsys.readouterr().err.strip() == admin.MESSAGES["config"]
