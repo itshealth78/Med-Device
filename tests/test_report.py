@@ -509,3 +509,13 @@ def test_vulnerability_aliases_are_shown_next_to_the_advisory_id():
                       aliases=["CVE-2024-0001", "<b>x</b>"])
     html = render([comp("a", vulnerabilities=[v])])
     assert "GHSA-xxxx-yyyy-zzzz (also CVE-2024-0001, &lt;b&gt;x&lt;/b&gt;)" in html
+
+
+def test_report_has_a_configuration_management_and_labeling_paragraph():
+    html = render([comp("a")])
+    section = html[html.index('id="configuration-management"'):html.index("</main>")]
+    assert "Configuration management and labeling" in section
+    assert "configuration management process" in section and "labeling" in section
+    assert "each build and release" in section and "new vulnerability information" in section
+    text = body_without_sentence(html).lower()
+    assert [w for w in FORBIDDEN if w in text] == []
