@@ -5,26 +5,28 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fda-sbom"
 version = "0.1.0"
-description = "Drafts FDA-ready SBOM packages for medical device makers"
+description = "Drafting aid for software bill of materials packages in FDA premarket cybersecurity submissions"
 requires-python = ">=3.12.6"
 dependencies = [
-    "fastapi",
-    "uvicorn",
-    "pydantic>=2",
-    "jinja2",
-    "httpx",
-    "cyclonedx-python-lib[validation]",
-    "spdx-tools",
-    "anthropic",
-    "google-genai",
-    "pypdf",
-    "openpyxl",
-    "argon2-cffi",
-    "python-multipart",
+    "fastapi>=0.115",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "pydantic>=2.6",
+    "jinja2>=3.1.2",
+    "httpx>=0.27",
+    "cyclonedx-python-lib[validation]>=11.0",
+    "spdx-tools>=0.8.2",
+    "license-expression>=30.0",
+    "anthropic>=2.12.0",
+    "google-genai>=3.6.1",
+    "pypdf>=5.0",
+    "openpyxl>=3.1",
+    "argon2-cffi>=23.1",
+    "python-multipart>=0.0.20",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

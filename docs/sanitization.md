@@ -9,7 +9,8 @@ An identifier is accepted only if it fully matches a strict grammar and is then 
 byte-identical. Anything else is dropped and `unknown_fields["identifiers"]` is set.
 
 - purl: `pkg:` + lowercase type + namespace/name segments of `[A-Za-z0-9._~%+-]` (percent-encoding
-  allowed, so scoped npm uses `%40`), one `@` only as the version separator, version of
+  allowed), one `@` only as the version separator (the leading `@` of an npm scope is the exception, see
+  below), version of
   `[A-Za-z0-9._~%+!:-]` (deb epochs and `sha256:` digests are valid). Qualifier keys are
   `[a-z0-9._-]`; values are `[A-Za-z0-9._~%+,:-]`. `repository_url`, `download_url`, `vcs_url` and
   keys containing token, apikey, api_key, access_key, password, passwd, secret, auth or credential
@@ -19,8 +20,10 @@ byte-identical. Anything else is dropped and `unknown_fields["identifiers"]` is 
 - CPE: `cpe:2.3:` plus exactly 11 fields, or the `cpe:/` form, with the CPE character set.
 - Identifiers over 2048 characters are dropped without scrubbing.
 
-An unencoded npm scope (`pkg:npm/@types/node@1`) is outside the grammar and is dropped (flagged);
-the scoped form must be written `pkg:npm/%40types/node@1`.
+An unencoded npm scope (`pkg:npm/@types/node@1`) is common in real SBOMs and is accepted: it is validated in
+its `%40` form and stored byte-identical as written (`pkg:npm/@types/node@1`). A leading `@` in any other
+purl type (`pkg:pypi/@x@1`) is still outside the grammar and is dropped (flagged), as is a second `@` after
+the scope.
 
 ## Free text (name, supplier, license, version, justifications): deny-heuristics
 
