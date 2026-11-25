@@ -69,12 +69,16 @@ async def job_create(request: Request):
     if not name or len(name) > MAX_NAME or len(version) > MAX_NAME:
         return render(request, "job_new.html.j2", status=400, auth=auth,
                       error="Enter a device name and a build version (200 characters at most each).")
+    author = fields.get("author", "").strip()
+    if len(author) > MAX_NAME:
+        return render(request, "job_new.html.j2", status=400, auth=auth,
+                      error="The SBOM author or manufacturer must be 200 characters or fewer.")
     deps = deps_of(request)
     jobs, _used = await _call(deps.store.owner_usage, auth.user_id)  # cheap early exit; the store enforces
     if jobs >= deps.config.max_jobs_per_user:
         raise WebError("job_limit")
     job_id = await _call(deps.store.create_job, auth.user_id, name, version,
-                         max_jobs=deps.config.max_jobs_per_user)
+                         max_jobs=deps.config.max_jobs_per_user, author=author)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 

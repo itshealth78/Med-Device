@@ -51,7 +51,7 @@ RESULT_UNREADABLE = "stored result is unreadable"
 REVIEW_TOO_LARGE = "review data too large"
 REVIEW_UNREADABLE = "review data unreadable"
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_RESULT_BYTES = 160 * 1024 * 1024
 OVERLAY_BLOB = "review.json"  # the customer's review decisions, beside (never inside) result.json
 MAX_OVERLAY_BYTES = 5 * 1024 * 1024
@@ -101,6 +101,7 @@ _MIGRATIONS = {
     2: ("ALTER TABLE jobs ADD COLUMN run_token TEXT",),
     3: ("ALTER TABLE jobs ADD COLUMN finalized_sha256 TEXT",),
     4: ("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner_id, created)",),
+    5: ("ALTER TABLE jobs ADD COLUMN author TEXT NOT NULL DEFAULT ''",),
 }
 
 
@@ -130,6 +131,7 @@ class JobRecord:
     finalized_by: str | None
     finalized_at: datetime | None
     finalized_sha256: str | None = None  # the result.json hash pinned at finalization
+    author: str = ""  # the SBOM author / manufacturer the customer named (scrubbed), "" when none
 
 
 @dataclass(frozen=True)
@@ -159,7 +161,7 @@ def _time(value: str | None) -> datetime | None:
 def _job(row: sqlite3.Row) -> JobRecord:
     return JobRecord(row["id"], row["owner_id"], row["device_name"], row["build_version"],
                      _time(row["created"]), row["status"], bool(row["keep_source"]),
-                     row["finalized_by"], _time(row["finalized_at"]), row["finalized_sha256"])
+                     row["finalized_by"], _time(row["finalized_at"]), row["finalized_sha256"], row["author"])
 
 
 def _upload(row: sqlite3.Row) -> UploadRecord:
@@ -382,7 +384,7 @@ class JobStore:
 
     @_guarded
     def create_job(self, owner_id: str, device_name: str, build_version: str, *,
-                   max_jobs: int | None = None) -> str:
+                   max_jobs: int | None = None, author: str = "") -> str:
         """max_jobs: refuse (JobLimitReached) when the owner already has that many, counted in the
         same write transaction as the insert, so concurrent creates cannot overshoot."""
         if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > MAX_OWNER:
@@ -390,6 +392,7 @@ class JobStore:
         # customer text: store only the scrubbed value, never the raw credential-bearing one
         device = safe_text(str(device_name), MAX_TEXT)
         version = safe_text(str(build_version), MAX_TEXT)
+        author = safe_text(str(author), MAX_TEXT)
         job_id = uuid.uuid4().hex
         job_dir = self._job_dir(job_id)
         try:
@@ -398,9 +401,9 @@ class JobStore:
                         "SELECT COUNT(*) FROM jobs WHERE owner_id = ?", (owner_id,)).fetchone()[0] >= max_jobs:
                     raise JobLimitReached(JOB_LIMIT)
                 conn.execute(
-                    "INSERT INTO jobs (id, owner_id, device_name, build_version, created, status, keep_source)"
-                    " VALUES (?, ?, ?, ?, ?, 'open', 0)",
-                    (job_id, owner_id, device, version, self._stamp()))
+                    "INSERT INTO jobs (id, owner_id, device_name, build_version, created, status, keep_source, author)"
+                    " VALUES (?, ?, ?, ?, ?, 'open', 0, ?)",
+                    (job_id, owner_id, device, version, self._stamp(), author))
                 self._make_job_dirs(job_dir)
         except BaseException as e:
             _remove_tree(job_dir)

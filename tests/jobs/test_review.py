@@ -766,6 +766,7 @@ def test_a_version_3_database_is_upgraded_and_keeps_its_finalized_jobs(tmp_path,
     job = s.create_job("alice", "Pump", "1")
     conn = sqlite3.connect(data / "jobs.sqlite3")
     conn.execute("ALTER TABLE jobs DROP COLUMN finalized_sha256")  # what a v3 database looks like
+    conn.execute("ALTER TABLE jobs DROP COLUMN author")
     conn.execute("UPDATE jobs SET status='finalized', finalized_by='alice',"
                  " finalized_at='2026-01-02T00:00:00+00:00'")
     conn.execute("PRAGMA user_version=3")
@@ -775,7 +776,7 @@ def test_a_version_3_database_is_upgraded_and_keeps_its_finalized_jobs(tmp_path,
     rec = upgraded.get_job(job, "alice")
     assert (rec.status, rec.finalized_by, rec.finalized_sha256) == ("finalized", "alice", None)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 6
     conn.close()
 
 

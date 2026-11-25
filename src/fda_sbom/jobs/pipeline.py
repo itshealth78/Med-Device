@@ -662,7 +662,7 @@ def _run(run: _Run, stale_failures: int = 0) -> tuple[PipelineResult, list[int]]
 
     def assemble():
         document = SbomDocument(device_name=job.device_name, build_version=job.build_version, components=final,
-                                author=deps.author, generation_context=",".join(sorted(kinds)),
+                                author=job.author or deps.author, generation_context=",".join(sorted(kinds)),
                                 created=deps.now())
         # Gaps of failed uploads are appended after analyze()'s own (which sort by component,
         # kind and field), in ascending upload id: a fixed, deterministic order.

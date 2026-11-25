@@ -65,7 +65,7 @@ def test_create_get_roundtrip(store, clock):
 
 def test_schema_is_versioned_wal_with_foreign_keys(store):
     conn = sqlite3.connect(store._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     conn.close()
 
@@ -1043,7 +1043,7 @@ def test_store_upgrades_a_version_1_database_and_keeps_its_jobs(tmp_path, clock)
     s.end_run(job_id, "alice", token)
     s.write_result(job_id, "alice", "result.json", b"x")
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 6
     conn.close()
 
 
@@ -1051,7 +1051,7 @@ def test_future_schema_version_is_still_refused(tmp_path):
     data = tmp_path / "future"
     data.mkdir(mode=0o700)
     conn = sqlite3.connect(data / "jobs.sqlite3")
-    conn.execute("PRAGMA user_version=6")
+    conn.execute("PRAGMA user_version=7")
     conn.close()
     with pytest.raises(JobError, match="^unsupported job store schema version$"):
         JobStore(data)
@@ -1079,12 +1079,13 @@ def test_store_upgrades_a_version_4_database_with_the_owner_index(tmp_path, cloc
     s.create_job("alice", "Pump", "1")
     conn = sqlite3.connect(s._root / "jobs.sqlite3")
     conn.execute("DROP INDEX jobs_owner")
+    conn.execute("ALTER TABLE jobs DROP COLUMN author")
     conn.execute("PRAGMA user_version=4")
     conn.commit()
     conn.close()
     s = JobStore(tmp_path / "d", now=clock)
     conn = sqlite3.connect(s._root / "jobs.sqlite3")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     plan = conn.execute("EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE owner_id = ? ORDER BY created DESC",
                         ("alice",)).fetchall()
     conn.close()
@@ -1263,3 +1264,26 @@ def test_release_orphaned_runs_never_follows_symlinks(store, tmp_path):
     work.symlink_to(shutil_target, target_is_directory=True)
     assert store.release_orphaned_runs() == 1  # the lock is freed; the link is not followed
     assert (shutil_target / "keep.txt").read_bytes() == b"keep"
+
+
+def test_job_author_is_stored_scrubbed_and_defaults_to_empty(store):
+    plain = store.create_job("alice", "Pump", "1")
+    named = store.create_job("alice", "Pump", "1", author="  Acme  Medical ")
+    assert store.get_job(plain, "alice").author == ""
+    assert store.get_job(named, "alice").author == "Acme Medical"
+
+
+def test_store_upgrades_a_version_5_database_with_the_author_column(tmp_path, clock):
+    s = JobStore(tmp_path / "d", now=clock)
+    job = s.create_job("alice", "Pump", "1")
+    conn = sqlite3.connect(s._root / "jobs.sqlite3")
+    conn.execute("ALTER TABLE jobs DROP COLUMN author")
+    conn.execute("PRAGMA user_version=5")
+    conn.commit()
+    conn.close()
+    s = JobStore(tmp_path / "d", now=clock)
+    assert s.get_job(job, "alice").author == ""
+    assert s.get_job(s.create_job("alice", "P2", "1", author="Acme"), "alice").author == "Acme"
+    conn = sqlite3.connect(s._root / "jobs.sqlite3")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    conn.close()

@@ -109,3 +109,39 @@ def test_the_upload_form_discloses_what_happens_to_documents(tmp_path, clock, on
     assert text.replace("`", "`") in page
     other = "Document extraction is not enabled" if on else "are sent to"
     assert other not in page
+
+
+# ------------------------------------------------------------------------ S1
+
+from web_helpers import page_csrf
+
+
+def test_the_author_reaches_the_exports_and_a_missing_one_is_still_unknown(app):
+    client = signed_in(app)
+    token = page_csrf(client, "/jobs/new")
+    r = client.post("/jobs", data={"csrf": token, "device_name": "Pump", "build_version": "1", "author": " Acme Med "})
+    job = r.headers["location"].rsplit("/", 1)[1]
+    assert upload(client, job, "requirements.txt", b"flask==3.0.0\n").status_code == 303
+    run_and_wait(app, client, job)
+    bom = json.loads(client.get(f"/jobs/{job}/download/cyclonedx").text)
+    assert bom["metadata"]["authors"] == [{"name": "Acme Med"}]
+    assert not any(p["name"] == "fda:unknown.author" for p in bom["metadata"]["properties"])
+    assert "Organization: Acme Med" in client.get(f"/jobs/{job}/download/spdx").text
+    app2 = create_app(WebConfig(data_dir=app.state.deps.config.data_dir.with_name("d2")),
+                      deps_factory=lambda: fake_deps(author=""))
+    client = signed_in(app2)
+    anon = new_job(client)
+    upload(client, anon, "requirements.txt", b"flask==3.0.0\n")
+    run_and_wait(app2, client, anon)
+    bom = json.loads(client.get(f"/jobs/{anon}/download/cyclonedx").text)
+    assert "authors" not in bom["metadata"]
+    assert any(p["name"] == "fda:unknown.author" for p in bom["metadata"]["properties"])
+
+
+def test_an_overlong_author_is_a_constant_error_that_is_not_reflected(app):
+    client = signed_in(app)
+    token = page_csrf(client, "/jobs/new")
+    canary = "A" * 201
+    r = client.post("/jobs", data={"csrf": token, "device_name": "Pump", "build_version": "1", "author": canary})
+    assert r.status_code == 400 and canary not in r.text and "200 characters or fewer" in r.text
+    assert client.post("/jobs", data={"csrf": token, "device_name": "Pump", "author": "A" * 200}).status_code == 303

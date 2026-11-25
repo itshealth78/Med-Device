@@ -7,6 +7,7 @@
   {{ m.csrf_field(csrf) }}
   <label>Device name <input type="text" name="device_name" required maxlength="200"></label>
   <label>Build version <input type="text" name="build_version" maxlength="200"></label>
+  <label>SBOM author / manufacturer (optional; named as the author of the SBOM) <input type="text" name="author" maxlength="200"></label>
   <button type="submit">Create job</button>
 </form>
 {% endblock %}
