@@ -163,7 +163,7 @@ def render_report(doc: SbomDocument, gaps: list[Gap], completeness: Completeness
             "patched": "upstream_match" in c.unknown_fields,
             "support_from_input": c.lookup_status.get("support") == "failed"
             and c.support_level != SupportLevel.unknown,
-            "vulns": [{"id": _text(v.id), "source": _text(v.source), "kev": v.in_kev,
+            "vulns": [{"id": _text(v.id), "aliases": [_text(a) for a in v.aliases], "source": _text(v.source), "kev": v.in_kev,
                        "date": v.looked_up_on.isoformat(),
                        "rationale": _text(v.customer_rationale, 1000)}
                       for v in c.vulnerabilities],

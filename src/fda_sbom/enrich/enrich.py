@@ -16,6 +16,7 @@ _IDS_DROPPED = ("vulnerability identifier(s) from the lookup service did not mat
 _VERSION_DIFFERS = "purl version differs from component version; results are for the component version"
 _TRUNCATED = (f"more than {MAX_VULNS_PER_COMPONENT} vulnerabilities were found; "
               "the rest were not kept")
+MAX_ALIASES = 20  # aliases kept per vulnerability
 _NO_OSV_DATA = "OSV has no data for this package type"
 _NO_PRODUCT = "no known product mapping for support status"
 
@@ -143,7 +144,9 @@ def _enrich_vulns(c: Component, vuln: VulnClient, kev_lookup, today: date) -> No
         if in_kev is None:
             complete = False
             in_kev = False
-        new = Vulnerability(id=record.id, source=record.source, in_kev=in_kev, looked_up_on=today)
+        aliases = [a for a in dict.fromkeys(valid) if a != record.id][:MAX_ALIASES]
+        new = Vulnerability(id=record.id, source=record.source, in_kev=in_kev, looked_up_on=today,
+                            aliases=aliases)
         if record.id in known:
             old = c.vulnerabilities[known[record.id]]
             c.vulnerabilities[known[record.id]] = new.model_copy(

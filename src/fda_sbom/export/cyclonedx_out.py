@@ -239,6 +239,9 @@ def _vulnerabilities(components: list[Component], refs: list[str]) -> list[dict]
                            "affects": [{"ref": ref}]}
             if v.customer_rationale.strip():
                 entry["analysis"] = {"detail": v.customer_rationale}
+            if v.aliases:  # CVE ids of a GHSA/PYSEC entry: CycloneDX 1.6 vulnerability references
+                entry["references"] = [{"id": a, "source": {"name": "NVD" if a.startswith("CVE-") else v.source}}
+                                       for a in v.aliases]
             entry["properties"] = [_prop("fda:in_kev", "true" if v.in_kev else "false"),
                                    _prop("fda:looked_up_on", v.looked_up_on.isoformat())]
             out.append(entry)

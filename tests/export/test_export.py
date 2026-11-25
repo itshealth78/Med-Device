@@ -19,6 +19,7 @@ from fda_sbom.model import (
     Component,
     Confidence,
     Hash,
+    Vulnerability,
     Origin,
     Provenance,
     Reason,
@@ -881,3 +882,16 @@ def test_unresolved_gaps_have_no_resolution_properties_and_document_level_ones_a
     d = to_spdx(doc, [done])
     assert "Gap resolved by the customer, unanswered_question:q1: Not applicable here" in d["comment"]
     assert spdx_messages(d) == []
+
+
+def test_vulnerability_aliases_are_cyclonedx_references_and_validate():
+    v = Vulnerability(id="GHSA-xxxx-yyyy-zzzz", source="OSV", in_kev=False, looked_up_on=date(2026, 11, 23),
+                      aliases=["CVE-2024-0001", "PYSEC-2024-1"])
+    bom, _ = export(make_doc([comp("a", vulnerabilities=[v])]))
+    [entry] = bom["vulnerabilities"]
+    assert entry["id"] == "GHSA-xxxx-yyyy-zzzz"
+    assert entry["references"] == [{"id": "CVE-2024-0001", "source": {"name": "NVD"}},
+                                   {"id": "PYSEC-2024-1", "source": {"name": "OSV"}}]
+    assert validate_cdx(bom) is None
+    plain = Vulnerability(id="CVE-2024-0002", source="OSV", in_kev=False, looked_up_on=date(2026, 11, 23))
+    assert "references" not in export(make_doc([comp("a", vulnerabilities=[plain])]))[0]["vulnerabilities"][0]

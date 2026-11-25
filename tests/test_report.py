@@ -502,3 +502,10 @@ def test_ok_with_unknown_version_is_not_covered_never_clean():
 def test_not_run_known_version_no_flag_gets_reason():
     html = render([comp("a", lookup_status={"vuln": "not_run"})])
     assert "not run (lookup not performed)" in html
+
+
+def test_vulnerability_aliases_are_shown_next_to_the_advisory_id():
+    v = Vulnerability(id="GHSA-xxxx-yyyy-zzzz", source="OSV", in_kev=False, looked_up_on=date(2026, 11, 23),
+                      aliases=["CVE-2024-0001", "<b>x</b>"])
+    html = render([comp("a", vulnerabilities=[v])])
+    assert "GHSA-xxxx-yyyy-zzzz (also CVE-2024-0001, &lt;b&gt;x&lt;/b&gt;)" in html

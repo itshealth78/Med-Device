@@ -57,6 +57,7 @@ class Vulnerability(BaseModel):
     in_kev: bool
     looked_up_on: date
     customer_rationale: str = ""
+    aliases: list[str] = []  # other ids OSV gives the same advisory (CVE ids for a GHSA or PYSEC entry)
 
 
 def _default_lookup_status() -> dict[str, str]:

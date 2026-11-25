@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 
-from fda_sbom.enrich.clients import split_purl_version
+from fda_sbom.enrich.clients import VulnRecord, split_purl_version
 from fda_sbom.enrich.enrich import enrich
 from fda_sbom.export._common import vuln_coverage
 from fda_sbom.export.cyclonedx_out import to_cyclonedx
@@ -72,3 +72,12 @@ def test_generic_purl_is_not_covered_in_completeness_report_and_cyclonedx():
              if p["name"].startswith("fda:vuln_assessment")}
     assert props["fda:vuln_assessment.not_covered_ref"] == "c1" and props["fda:vuln_assessment.complete"] == "false"
     assert "vulnerabilities" not in bom
+
+
+def test_osv_aliases_are_kept_valid_deduplicated_and_bounded():
+    aliases = ["CVE-2024-0001", "CVE-2024-0001", "bad alias!", "GHSA-xxxx-yyyy-zzzz"] + [f"CVE-2024-{i:04d}" for i in range(100, 140)]
+    record = VulnRecord(id="GHSA-xxxx-yyyy-zzzz", source="OSV", aliases=aliases)
+    c, _ = one("pkg:pypi/flask@3.0.0", FakeVuln([record]), version="3.0.0")
+    [v] = c.vulnerabilities
+    assert v.aliases[:2] == ["CVE-2024-0001", "CVE-2024-0100"] and len(v.aliases) == 20
+    assert "GHSA-xxxx-yyyy-zzzz" not in v.aliases and "bad alias!" not in v.aliases

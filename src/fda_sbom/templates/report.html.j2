@@ -98,7 +98,7 @@ th{background:#eee}
 <tbody>
 {% for r in rows %}
 {% for v in r.vulns %}
-<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ v.id }}</td><td>{{ v.source }}</td><td>{% if v.kev %}Known exploited (CISA KEV){% else %}not listed{% endif %}</td><td>{{ v.date }}</td><td>{{ v.rationale }}</td></tr>
+<tr><th scope="row">{{ r.name }} {{ r.version }}</th><td>{{ v.id }}{% if v.aliases %} (also {{ v.aliases|join(", ") }}){% endif %}</td><td>{{ v.source }}</td><td>{% if v.kev %}Known exploited (CISA KEV){% else %}not listed{% endif %}</td><td>{{ v.date }}</td><td>{{ v.rationale }}</td></tr>
 {% endfor %}
 {% if r.vuln_status != "ok" %}
 <tr><th scope="row">{{ r.name }} {{ r.version }}</th><td colspan="5" class="bad">{{ r.vuln_status }}: this component is NOT fully assessed for known vulnerabilities{% if r.vulns %}; the entries above may be incomplete{% endif %}. This is not a clean result.</td></tr>
