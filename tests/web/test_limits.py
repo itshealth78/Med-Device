@@ -182,3 +182,64 @@ def test_the_result_file_is_read_once_for_an_export(app, monkeypatch):
     monkeypatch.setattr(store, "read_result", lambda j, o, n: reads.append(n) or real(j, o, n))
     assert client.get(f"/jobs/{job}/download/cyclonedx").status_code == 200
     assert "result.json" not in reads  # only the verified handle reads the result
+
+
+# ------------------------------------------------------------- fix round 2
+
+def test_a_parked_load_does_not_make_unrelated_pages_503(app, monkeypatch):
+    client, job, _ = analysed(app)
+    empty = job_with_upload(client, "No result yet")
+    bob = signed_in(app, "bob@example.com")
+    baseline = bob.get(f"/jobs/{'e' * 32}")
+    entered, release = _park_loads(monkeypatch)
+    t = threading.Thread(target=lambda: client.get(f"/jobs/{job}"))
+    t.start()
+    try:
+        assert entered.wait(10)
+        assert client.get(f"/jobs/{empty}").status_code == 200  # no result: no slot
+        for target in (job, "f" * 32):  # foreign and unknown: the same 404, never a 503
+            r = bob.get(f"/jobs/{target}")
+            assert r.status_code == 404 and r.text == baseline.text
+        assert bob.get(f"/jobs/{job}/download/cyclonedx").status_code == 404
+        assert client.get(f"/jobs/{empty}/download/cyclonedx").status_code == 409
+        assert client.get(f"/jobs/{job}").status_code == 503  # a real second load is still refused
+    finally:
+        release.set()
+        t.join(15)
+
+
+def test_a_cancelled_request_cannot_leak_a_slot(app, monkeypatch):
+    import asyncio
+    from fda_sbom.web import routes_review
+    client, job, _ = analysed(app)
+    real = routes_review.run_in_threadpool
+
+    async def cancelled_before_the_thread_runs(fn, *args, **kwargs):
+        if fn is routes_review._export:
+            raise asyncio.CancelledError
+        return await real(fn, *args, **kwargs)
+    monkeypatch.setattr(routes_review, "run_in_threadpool", cancelled_before_the_thread_runs)
+    try:
+        client.get(f"/jobs/{job}/download/cyclonedx")
+    except BaseException:  # noqa: B036 - the cancellation surfaces in the test client
+        pass
+    monkeypatch.undo()
+    assert app.state.deps.loads.try_acquire()  # the single slot is free
+    app.state.deps.loads.release()
+    assert client.get(f"/jobs/{job}/download/cyclonedx").status_code == 200
+
+
+def test_parse_result_bytes_refuses_oversized_input():
+    from fda_sbom.jobs.errors import ResultTooLarge
+    with pytest.raises(ResultTooLarge):
+        pipeline.parse_result_bytes(b" " * (pipeline.MAX_LOAD_BYTES + 1))
+    with pytest.raises(Exception, match="unreadable"):
+        pipeline.parse_result_bytes(b" " * pipeline.MAX_LOAD_BYTES)  # at the cap: parsed, found malformed
+
+
+def test_the_verified_read_checks_the_size_before_reading(app, monkeypatch):
+    from fda_sbom.jobs.errors import ResultTooLarge
+    client, job, _ = analysed(app)
+    monkeypatch.setattr(pipeline, "MAX_LOAD_BYTES", 10)
+    with pytest.raises(ResultTooLarge):
+        pipeline.read_verified_result_bytes(app.state.deps.store, job, owner_id(app))

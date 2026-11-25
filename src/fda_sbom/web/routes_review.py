@@ -4,6 +4,7 @@ Every route resolves the job with the session user's id first, so a foreign job 
 missing one. Responses carry constant text only; a submitted value is never echoed in an error page."""
 import json
 import math
+from contextlib import contextmanager
 from importlib import metadata
 from urllib.parse import quote
 
@@ -96,20 +97,18 @@ async def _call(fn, *args, **kwargs):
         raise WebError("bad_request") from None
 
 
-async def _loading(request: Request, fn, *args):
-    """A call that parses a whole stored result: it needs one of `concurrent_result_loads` slots (each load
-    holds a result of up to 32 MiB, many times over while parsing), else a constant 503. The slot is
-    released by the worker thread itself, so a client that disconnects cannot free it early."""
-    gate = deps_of(request).loads
+@contextmanager
+def _load_slot(gate):
+    """One of `concurrent_result_loads` slots around a full parse of a stored result (up to 32 MiB, many
+    times that in memory while parsing), else a constant 503. Taken and released by the worker thread
+    itself: a client that disconnects cannot free it early and a cancelled request can never leak it.
+    Only code that really loads a result takes one; ownership and no-result paths never do."""
     if not gate.try_acquire():
         raise WebError("busy", {"Retry-After": RETRY_AFTER})
-
-    def held():
-        try:
-            return fn(*args)
-        finally:
-            gate.release()
-    return await _call(held)
+    try:
+        yield
+    finally:
+        gate.release()
 
 
 async def _open_job(request: Request, auth, job_id: str):
@@ -186,7 +185,7 @@ def _gap_row(gap, names: dict[str, str], overlay) -> dict:
     }
 
 
-def _view(store, runs, job_id: str, owner_id: str, page: int, gpage: int) -> dict:
+def _view(store, runs, gate, job_id: str, owner_id: str, page: int, gpage: int) -> dict:
     job = store.get_job(job_id, owner_id)
     uploads = store.list_uploads(job_id, owner_id)
     running = store.run_status(job_id, owner_id) == "running" or runs.active(job_id)
@@ -202,7 +201,8 @@ def _view(store, runs, job_id: str, owner_id: str, page: int, gpage: int) -> dic
                  gap_total=summary.gap_count, warnings=summary.warnings, notes=summary.local_patch_notes,
                  outcomes=summary.outcomes)
         a["pending"] = bool(overlay and overlay.revision > summary.overlay_revision)
-        result = pipeline.load_result(store, job_id, owner_id)
+        with _load_slot(gate):
+            result = pipeline.load_result(store, job_id, owner_id)
     except ResultTooLarge:
         return {"job": job, "uploads": uploads, "a": a}
     except ResultUnreadable:
@@ -225,7 +225,7 @@ async def job_detail(request: Request, job_id: str):
     auth = await run_in_threadpool(require_auth, request)
     deps = deps_of(request)
     query = request.query_params
-    view = await _loading(request, _view, deps.store, deps.runs, job_id, auth.user_id,
+    view = await _call(_view, deps.store, deps.runs, deps.loads, job_id, auth.user_id,
                        _page_number(query.get("page")), _page_number(query.get("gpage")))
     return render(request, "job.html.j2", auth=auth, kinds=OFFERED_KINDS, flash=FLASH.get(query.get("msg", "")),
                   **view)
@@ -393,7 +393,7 @@ async def finalize(request: Request, job_id: str):
 
 # ----------------------------------------------------------------- downloads
 
-def _export(store, job_id: str, owner_id: str, fmt: str) -> bytes:
+def _export(store, gate, job_id: str, owner_id: str, fmt: str) -> bytes:
     """The export of the stored result, read through the hash-verified path: the result's sha256 must
     match its summary (and, once finalized, the hash pinned at finalization) or nothing is produced.
     The stored result already carries the review overlay as of its run (run_pipeline applies it), so it
@@ -404,14 +404,15 @@ def _export(store, job_id: str, owner_id: str, fmt: str) -> bytes:
         raise NoAnalysis
     if size > pipeline.MAX_LOAD_BYTES:
         raise ResultTooLarge(pipeline.TOO_LARGE_TO_LOAD)
-    # one read: the bytes whose sha256 was checked (against the summary and any pin) are the bytes parsed
-    result = pipeline.parse_result_bytes(pipeline.read_verified_result_bytes(store, job_id, owner_id))
-    gaps = list(result.gaps)
-    if fmt == "cyclonedx":
-        return cyclonedx_out.dumps(cyclonedx_out.to_cyclonedx(result.document, gaps, TOOL_VERSION)).encode()
-    if fmt == "spdx":
-        return json.dumps(to_spdx(result.document, gaps), indent=2, ensure_ascii=False).encode()
-    return render_report(result.document, gaps, result.completeness).encode()
+    with _load_slot(gate):
+        # one read: the bytes whose sha256 was checked (against the summary and any pin) are the bytes parsed
+        result = pipeline.parse_result_bytes(pipeline.read_verified_result_bytes(store, job_id, owner_id))
+        gaps = list(result.gaps)
+        if fmt == "cyclonedx":
+            return cyclonedx_out.dumps(cyclonedx_out.to_cyclonedx(result.document, gaps, TOOL_VERSION)).encode()
+        if fmt == "spdx":
+            return json.dumps(to_spdx(result.document, gaps), indent=2, ensure_ascii=False).encode()
+        return render_report(result.document, gaps, result.completeness).encode()
 
 
 @router.get("/jobs/{job_id}/download/{fmt}")
@@ -420,7 +421,7 @@ async def download(request: Request, job_id: str, fmt: str):
     if fmt not in FORMATS:
         raise WebError("not_found")
     try:
-        body = await _loading(request, _export, deps_of(request).store, job_id, auth.user_id, fmt)
+        body = await _call(_export, deps_of(request).store, deps_of(request).loads, job_id, auth.user_id, fmt)
     except NoAnalysis:
         raise WebError("no_analysis_download") from None
     content_type, suffix = FORMATS[fmt]

@@ -1210,3 +1210,56 @@ def test_release_orphaned_runs_leaves_finalized_jobs_alone(store):
         conn.commit()
     assert store.release_orphaned_runs() == 0
     assert _running_flags(store, job)[0] == 1
+
+
+def _plant_work(store, job, owner):
+    token = store.begin_run(job, owner)
+    leftover = store.run_work_dir(job, owner, token) / "extracted.c"
+    leftover.write_bytes(b"source")
+    return token, leftover
+
+
+def test_release_orphaned_runs_keeps_the_work_of_finalized_jobs(store):
+    import sqlite3
+    from contextlib import closing
+    job = store.create_job("alice", "d", "1")
+    _, leftover = _plant_work(store, job, "alice")
+    with closing(sqlite3.connect(store._db)) as conn:
+        conn.execute("UPDATE jobs SET status = 'finalized' WHERE id = ?", (job,))
+        conn.commit()
+    assert store.release_orphaned_runs() == 0
+    assert leftover.read_bytes() == b"source" and _running_flags(store, job)[0] == 1
+
+
+def test_release_orphaned_runs_keeps_the_work_of_idle_jobs(store):
+    job = store.create_job("alice", "d", "1")
+    token, leftover = _plant_work(store, job, "alice")
+    store.end_run(job, "alice", token)  # idle again, but a (later) run's files sit in work/
+    assert store.release_orphaned_runs() == 0
+    assert leftover.read_bytes() == b"source"
+
+
+def test_release_orphaned_runs_never_follows_symlinks(store, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep")
+    (tmp_path / "file.txt").write_bytes(b"keep")
+    job = store.create_job("alice", "d", "1")
+    token = store.begin_run(job, "alice")
+    run_dir = store.run_work_dir(job, "alice", token)
+    (run_dir / "dir_link").symlink_to(outside, target_is_directory=True)
+    (run_dir / "file_link").symlink_to(tmp_path / "file.txt")
+    assert store.release_orphaned_runs() == 1
+    assert (outside / "keep.txt").read_bytes() == b"keep" and (tmp_path / "file.txt").read_bytes() == b"keep"
+    assert not run_dir.exists()
+    # work/ itself replaced by a link to a directory outside the data dir
+    job2 = store.create_job("alice", "d2", "1")
+    store.begin_run(job2, "alice")
+    work = store.work_dir(job2, "alice")
+    shutil_target = tmp_path / "outside2"
+    shutil_target.mkdir()
+    (shutil_target / "keep.txt").write_bytes(b"keep")
+    work.rmdir()
+    work.symlink_to(shutil_target, target_is_directory=True)
+    assert store.release_orphaned_runs() == 1  # the lock is freed; the link is not followed
+    assert (shutil_target / "keep.txt").read_bytes() == b"keep"

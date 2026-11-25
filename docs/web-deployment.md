@@ -62,10 +62,15 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
   count is logged) and the interrupted run's `work/` directory is removed. This assumes ONE process per
   data directory: a second instance started on the same directory would release the first one's live
   runs (the in-process rate limiter already requires a single process).
-- **Concurrent result loads.** The job page and every download parse the whole stored result (up to
+- **Concurrent result loads.** The job page (only when a result exists) and every download parse the whole stored result (up to
   32 MiB, a multiple of that in memory while parsing). At most `FDA_SBOM_CONCURRENT_RESULT_LOADS`
-  (default 2) do so at once; a request beyond that gets `503` with `Retry-After: 30`. Size it to the
+  (default 2) do so at once; a request beyond that gets `503` with `Retry-After: 30`. Ownership checks,
+  unknown or foreign jobs and jobs with no result never take a slot. Size it to the
   host's memory. A summary-only page for large results is deferred (known v1 limit).
+- **Export bodies stay in memory** until the client reads them (a finished 20-24 MB export held per slow or
+  non-reading connection: 20 such connections held about 660 MiB). A known v1 limit; the proxy's response
+  buffering and timeouts and uvicorn's `limit_concurrency` (64) bound it. Future fix: spool the export to a
+  0600 temp file and stream it.
 - **Result size.** Pages, review and downloads load the stored result (at most 32 MiB). A larger result
   shows its summary and a constant "needs a smaller input" message and downloads answer `413`: a known
   limit of this version.

@@ -817,6 +817,8 @@ def read_verified_result_bytes(store: JobStore, job_id: str, owner_id: str) -> b
     """result.json whose sha256 was verified (against the summary, and the pin once finalized)
     on the very bytes returned. ResultUnreadable (constant) on any mismatch."""
     with open_verified_result(store, job_id, owner_id) as handle:
+        if handle.size > MAX_LOAD_BYTES:  # before the read: nothing this large is ever held in memory
+            raise ResultTooLarge(TOO_LARGE_TO_LOAD)
         return handle.fileobj.read()
 
 
