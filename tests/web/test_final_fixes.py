@@ -38,3 +38,74 @@ def test_a_generic_purl_component_is_not_covered_on_the_page_report_and_cycloned
     bom = json.loads(client.get(f"/jobs/{job}/download/cyclonedx").text)
     refs = [p["value"] for p in bom["metadata"]["properties"] if p["name"] == "fda:vuln_assessment.not_covered_ref"]
     assert "openssl" in refs
+
+
+# ------------------------------------------------------------------------ M2
+
+import dataclasses
+
+from fda_sbom.web import runs
+from fda_sbom.web.config import ConfigError
+
+
+def _llm_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runs, "make_client", lambda provider: calls.append(provider) or object())
+    return calls
+
+
+def test_llm_extraction_is_off_by_default_even_with_an_api_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    calls = _llm_calls(monkeypatch)
+    assert runs.production_deps(WebConfig(data_dir="/x")).llm is None and calls == []
+    assert WebConfig.from_env({"FDA_SBOM_DATA_DIR": "/x", "FDA_SBOM_TRUSTED_HOSTS": "h"}).llm_extraction is False
+
+
+def test_llm_extraction_on_with_a_key_builds_the_selected_client(monkeypatch):
+    calls = _llm_calls(monkeypatch)
+    env = {"FDA_SBOM_DATA_DIR": "/x", "FDA_SBOM_TRUSTED_HOSTS": "h", "FDA_SBOM_LLM_EXTRACTION": "1",
+           "LLM_PROVIDER": "gemini"}
+    cfg = WebConfig.from_env(env)
+    assert cfg.llm_extraction and cfg.llm_provider == "gemini"
+    assert runs.production_deps(cfg).llm is not None and calls == ["gemini"]
+
+
+def test_llm_extraction_on_without_a_key_has_no_llm(monkeypatch):
+    from fda_sbom.inputs.errors import MissingApiKey
+
+    def no_key(provider):
+        raise MissingApiKey("x")
+    monkeypatch.setattr(runs, "make_client", no_key)
+    assert runs.production_deps(WebConfig(data_dir="/x", llm_extraction=True)).llm is None
+
+
+def test_a_real_client_is_not_built_without_its_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert runs.production_deps(WebConfig(data_dir="/x", llm_extraction=True)).llm is None
+
+
+@pytest.mark.parametrize("env", [{"FDA_SBOM_LLM_EXTRACTION": "yes"}, {"FDA_SBOM_LLM_EXTRACTION": "true"},
+                                 {"LLM_PROVIDER": "openai"}])
+def test_llm_config_typos_are_refused(env):
+    with pytest.raises(ConfigError):
+        WebConfig.from_env({"FDA_SBOM_DATA_DIR": "/x", "FDA_SBOM_TRUSTED_HOSTS": "h", **env})
+    with pytest.raises(ConfigError):
+        dataclasses.replace(WebConfig(data_dir="/x"), llm_provider="openai").validate()
+
+
+@pytest.mark.parametrize("on, provider, text", [
+    (False, "anthropic", "Document extraction is not enabled on this server; documents are not read."),
+    (True, "anthropic", "Files of kind `document` are sent to Anthropic to extract component names; "
+                        "do not upload documents you may not share with them."),
+    (True, "gemini", "Files of kind `document` are sent to Google Gemini to extract component names; "
+                     "do not upload documents you may not share with them."),
+])
+def test_the_upload_form_discloses_what_happens_to_documents(tmp_path, clock, on, provider, text):
+    app = create_app(WebConfig(data_dir=tmp_path / "d", llm_extraction=on, llm_provider=provider), now=clock,
+                     deps_factory=fake_deps)
+    client = signed_in(app)
+    job = new_job(client)
+    page = client.get(f"/jobs/{job}").text
+    assert text.replace("`", "`") in page
+    other = "Document extraction is not enabled" if on else "are sent to"
+    assert other not in page

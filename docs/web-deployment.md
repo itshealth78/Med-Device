@@ -18,6 +18,7 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 | `FDA_SBOM_INSECURE_COOKIES` | `1`: development over plain HTTP only |
 | `FDA_SBOM_MAX_UPLOAD_BYTES` | per-file upload cap in bytes (default 104857600 = 100 MiB) |
 | `FDA_SBOM_CONCURRENT_RUNS` | analyses that may run at once in this process (default 2); see below |
+| `FDA_SBOM_LLM_EXTRACTION` | `1` lets `document` uploads be sent to the LLM provider to extract component names (default off, even when an API key is set; any other value is refused at startup) |
 | `FDA_SBOM_CONCURRENT_RESULT_LOADS` | stored results that may be parsed at once by the job page and downloads (default 2); see below |
 
 ## Things that bite
@@ -85,3 +86,26 @@ and `proxy_headers=False` (the app handles `X-Forwarded-For` itself).
 - **State-changing routes** (`/run`, `/questionnaire`, `/gaps/{key}`, `/components/{id}/confirm|edit`,
   `/review/reset`, `/finalize`) all need the CSRF token (`csrf` field or `X-CSRF-Token` header). `{key}` and
   `{id}` are URL-encoded in the path (encode `/` as `%2F`).
+
+## Outbound connections and LLM extraction
+
+The service makes these outbound calls and nothing else (`syft`, if you use it, runs with a stripped environment):
+
+| Host | Used for | What is sent |
+|---|---|---|
+| `api.osv.dev` | known vulnerabilities | package URLs (without version) and component versions, for package types OSV covers only |
+| `www.cisa.gov` | CISA known-exploited list | nothing about the customer: the public list is downloaded and matched locally by vulnerability id |
+| `endoflife.date` | support status and end-of-support dates | the product name of components that map to a known product (as the URL path; no version) |
+| `api.anthropic.com` or `generativelanguage.googleapis.com` | extracting components from `document` uploads | the text of those documents (only when `FDA_SBOM_LLM_EXTRACTION=1`) |
+
+Environment for LLM extraction (not read at all unless `FDA_SBOM_LLM_EXTRACTION=1`):
+
+| Variable | Meaning |
+|---|---|
+| `LLM_PROVIDER` | `anthropic` (default) or `gemini`; any other value is refused at startup |
+| `ANTHROPIC_API_KEY` | key for the `anthropic` provider |
+| `GEMINI_API_KEY` | key for the `gemini` provider |
+
+An API key alone does not enable extraction: the operator opt-in is required. When enabled, the upload form tells
+customers that `document` files are sent to the named provider; when disabled it says documents are not read.
+Operators remain responsible for their own agreement with the provider.

@@ -22,6 +22,7 @@ from ..jobs import pipeline
 from ..jobs.errors import ResultTooLarge, ResultUnreadable
 from ..model import Confidence
 from ..report import render_report
+from .config import LLM_PROVIDERS
 from .routes_jobs import OFFERED_KINDS, _store_error
 from .runs import ACCEPTED, DUPLICATE
 from .security import REPORT_CSP, WebError, deps_of, guarded_form, render, require_auth
@@ -220,6 +221,14 @@ def _view(store, runs, gate, job_id: str, owner_id: str, page: int, gpage: int) 
     return {"job": job, "uploads": uploads, "a": a}
 
 
+def llm_notice(config) -> str:
+    """The disclosure shown next to the upload kind selector; the provider name comes from the configuration."""
+    if config.llm_extraction:
+        return (f"Files of kind `document` are sent to {LLM_PROVIDERS[config.llm_provider]} to extract component "
+                "names; do not upload documents you may not share with them.")
+    return "Document extraction is not enabled on this server; documents are not read."
+
+
 @router.get("/jobs/{job_id}")
 async def job_detail(request: Request, job_id: str):
     auth = await run_in_threadpool(require_auth, request)
@@ -227,7 +236,8 @@ async def job_detail(request: Request, job_id: str):
     query = request.query_params
     view = await _call(_view, deps.store, deps.runs, deps.loads, job_id, auth.user_id,
                        _page_number(query.get("page")), _page_number(query.get("gpage")))
-    return render(request, "job.html.j2", auth=auth, kinds=OFFERED_KINDS, flash=FLASH.get(query.get("msg", "")),
+    return render(request, "job.html.j2", auth=auth, kinds=OFFERED_KINDS, llm_notice=llm_notice(deps.config),
+                  flash=FLASH.get(query.get("msg", "")),
                   **view)
 
 

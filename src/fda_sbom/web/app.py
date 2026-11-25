@@ -16,7 +16,7 @@ from ..jobs.store import utc_now
 from . import routes_auth, routes_jobs, routes_review
 from .config import WebConfig
 from .ratelimit import RateLimiter
-from .runs import RunPool, production_deps
+from .runs import RunPool, production_factory
 from .security import (ErrorPages, SecurityMiddleware, UploadGate, WebDeps, install_error_handlers)
 from .sessions import FormTokens, SessionStore, load_secret_key
 from .users import UserStore
@@ -42,7 +42,7 @@ def create_app(config: WebConfig, *, store: JobStore | None = None, deps_factory
                       autoescape=select_autoescape(enabled_extensions=("j2",), default=True,
                                                    default_for_string=True))
     errors = ErrorPages(env)
-    factory = deps_factory or production_deps
+    factory = deps_factory or production_factory(config)
     # Before the pool exists, with no run alive in this process: a killed process (SIGTERM) leaves run locks
     # behind. Single process on this data dir (as the in-process rate limiter already requires).
     released = store.release_orphaned_runs()

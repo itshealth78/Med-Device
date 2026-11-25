@@ -4,6 +4,7 @@ A run is accepted only when a worker slot is free and the job has no run of its 
 otherwise the caller gets a constant refusal at once. The store's begin_run lock stays the authority
 (it also covers a crashed run, by TTL); the in-process set only makes the refusal immediate and keeps
 a losing request from taking a slot. Logs carry the job id and the exception class name only."""
+import functools
 import logging
 import threading
 from collections import OrderedDict
@@ -24,16 +25,23 @@ MAX_FAILED_MEMORY = 1000  # jobs whose last run failed, remembered in memory (ol
 ACCEPTED, FULL, DUPLICATE = "accepted", "full", "duplicate"
 
 
-def production_deps() -> Dependencies:
-    """Real OSV/KEV/endoflife clients and the configured LLM client (none when its key is absent: document
-    uploads then fail with a gap, as the pipeline defines)."""
-    try:
-        llm = make_client()
-    except (MissingApiKey, LlmUnavailable, ValueError):
-        llm = None
+def production_deps(config) -> Dependencies:
+    """Real OSV/KEV/endoflife clients. The LLM client exists only when the operator opted in
+    (FDA_SBOM_LLM_EXTRACTION=1) AND the selected provider's API key is set: otherwise `document` uploads fail
+    with a gap, as the pipeline defines, and nothing a customer uploads is sent to an LLM provider."""
+    llm = None
+    if config.llm_extraction:
+        try:
+            llm = make_client(config.llm_provider)
+        except (MissingApiKey, LlmUnavailable, ValueError):
+            llm = None
     return Dependencies(vuln=OsvClient(), kev=CisaKevClient(), support=EndOfLifeClient(), llm=llm,
                         runner=SubprocessRunner(), today=datetime.now(timezone.utc).date(),
                         now=lambda: datetime.now(timezone.utc))
+
+
+def production_factory(config) -> Callable[[], Dependencies]:
+    return functools.partial(production_deps, config)
 
 
 class RunPool:

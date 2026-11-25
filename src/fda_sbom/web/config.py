@@ -7,12 +7,29 @@ from pathlib import Path
 MIB = 1024 * 1024
 DEFAULT_HOSTS = ("localhost", "127.0.0.1", "testserver")  # test-friendly; production sets FDA_SBOM_TRUSTED_HOSTS
 
+LLM_PROVIDERS = {"anthropic": "Anthropic", "gemini": "Google Gemini"}  # provider id -> name shown to customers
 NO_HOSTS = "trusted hosts are required"
 BAD_CONFIG = "invalid web configuration"
 
 
 class ConfigError(Exception):
     """Constant text only: a configuration value may be a secret path or host."""
+
+
+def _provider(value: str | None) -> str:
+    value = value or "anthropic"
+    if value not in LLM_PROVIDERS:
+        raise ConfigError(BAD_CONFIG)
+    return value
+
+
+def _flag(value: str | None) -> bool:
+    """"1" on, unset/empty/"0" off; anything else is a typo that must not silently mean "off"."""
+    if value in (None, "", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ConfigError(BAD_CONFIG)
 
 
 @dataclass(frozen=True)
@@ -32,6 +49,10 @@ class WebConfig:
     # Full result loads (job page, downloads) each parse a result of up to 32 MiB into memory (about 50x
     # that at peak); a request beyond this gets 503. Size to the host's memory.
     concurrent_result_loads: int = 2
+    # Document extraction sends the text of `document` uploads to a third-party LLM provider. Off unless the
+    # operator opts in (an API key in the environment alone never enables it).
+    llm_extraction: bool = False
+    llm_provider: str = "anthropic"
     upload_wait_seconds: float = 10.0  # a request waits this long for a slot, then gets 503
     upload_timeout_seconds: float = 900.0  # a slot is never held longer than this (slow-body attack)
     allow_registration: bool = False  # open registration has no email verification: opt in only
@@ -75,6 +96,8 @@ class WebConfig:
                 behind_proxy=env.get("FDA_SBOM_BEHIND_PROXY") == "1",
                 trusted_proxy_count=int(env.get("FDA_SBOM_TRUSTED_PROXY_COUNT", "1")),
                 max_upload_bytes=int(env.get("FDA_SBOM_MAX_UPLOAD_BYTES", str(100 * MIB))),
+                llm_extraction=_flag(env.get("FDA_SBOM_LLM_EXTRACTION")),
+                llm_provider=_provider(env.get("LLM_PROVIDER")),
                 concurrent_runs=int(env.get("FDA_SBOM_CONCURRENT_RUNS", "2")),
                 concurrent_result_loads=int(env.get("FDA_SBOM_CONCURRENT_RESULT_LOADS", "2")),
             )
@@ -85,6 +108,8 @@ class WebConfig:
         if not self.trusted_hosts:
             raise ConfigError(NO_HOSTS)
         if any(h == "*" or not h.strip() for h in self.trusted_hosts):
+            raise ConfigError(BAD_CONFIG)
+        if self.llm_provider not in LLM_PROVIDERS:
             raise ConfigError(BAD_CONFIG)
         if self.behind_proxy and self.trusted_proxy_count < 1:
             raise ConfigError(BAD_CONFIG)

@@ -180,18 +180,17 @@ def test_delete_removes_job(tmp_path, clock):
     assert client.get(f"/jobs/{job}/download/cyclonedx").status_code == 404
 
 
-def test_production_deps_without_an_llm_key_has_no_llm(monkeypatch):
-    def refuse():
-        from fda_sbom.inputs.errors import MissingApiKey
-        raise MissingApiKey("x")
-    monkeypatch.setattr(runs, "make_client", refuse)
-    deps = runs.production_deps()
-    assert deps.llm is None and type(deps.vuln).__name__ == "OsvClient"
-    assert type(deps.kev).__name__ == "CisaKevClient" and type(deps.support).__name__ == "EndOfLifeClient"
+def test_production_deps_builds_the_real_lookup_clients(monkeypatch):
+    monkeypatch.setattr(runs, "make_client", lambda provider: pytest.fail("no LLM unless opted in"))
+    deps = runs.production_deps(WebConfig(data_dir="/x"))
+    assert type(deps.vuln).__name__ == "OsvClient" and type(deps.kev).__name__ == "CisaKevClient"
+    assert type(deps.support).__name__ == "EndOfLifeClient" and deps.llm is None
 
 
 def test_the_default_factory_is_the_production_one(tmp_path, clock):
-    assert create_app(WebConfig(data_dir=tmp_path / "d"), now=clock).state.deps.deps_factory is runs.production_deps
+    config = WebConfig(data_dir=tmp_path / "d")
+    factory = create_app(config, now=clock).state.deps.deps_factory
+    assert factory.func is runs.production_deps and factory.args == (config,)
 
 
 # ------------------------------------------------------------------- config
