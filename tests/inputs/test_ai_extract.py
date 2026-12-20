@@ -290,6 +290,19 @@ def test_encrypted_pdf_is_unsupported(tmp_path):
         read_document(f)
 
 
+def test_owner_restricted_pdf_is_readable(tmp_path):
+    src = tmp_path / "plain.pdf"
+    src.write_bytes(_pdf("zlib 1.3.1"))
+    from pypdf import PdfReader
+    w = PdfWriter(clone_from=PdfReader(src))
+    w.encrypt("", owner_password="owner", algorithm="AES-256")
+    f = tmp_path / "a.pdf"
+    with f.open("wb") as fh:
+        w.write(fh)
+    text, warnings = read_document(f)
+    assert "zlib 1.3.1" in text and warnings == []
+
+
 def test_corrupt_pdf_is_unsupported(tmp_path):
     f = tmp_path / "a.pdf"
     f.write_bytes(b"%PDF-1.4 garbage")

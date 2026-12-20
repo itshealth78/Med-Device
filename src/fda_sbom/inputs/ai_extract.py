@@ -144,7 +144,9 @@ def _read_xlsx(path: Path) -> tuple[str, list[str]]:
 def _read_pdf(path: Path) -> tuple[str, list[str]]:
     from pypdf import PdfReader
     reader = PdfReader(path)
-    if reader.is_encrypted:
+    if reader.is_encrypted and not reader.decrypt(""):
+        # Owner-restricted PDFs (copy/edit blocked, no open password) decrypt with an empty
+        # user password; only files that need a real password are unsupported.
         raise UnsupportedFormat(f"{path.name}: encrypted PDF")
     pages = reader.pages
     warnings: list[str] = []
