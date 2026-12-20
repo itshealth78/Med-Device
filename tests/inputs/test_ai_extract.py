@@ -182,6 +182,43 @@ def test_oversized_document_truncated():
     assert any("truncated" in w for w in warnings)
 
 
+class ChunkClient:
+    """Answers each call with only the components whose names appear in that call's text,
+    so the replies together are complete but no single reply holds everything."""
+    def __init__(self, names):
+        self.names, self.calls = names, []
+
+    def complete(self, system: str, user: str) -> str:
+        self.calls.append(user)
+        return json.dumps([{"name": n, "version": "1.0", "producer": None}
+                           for n in self.names if f"{n} 1.0" in user])
+
+
+def test_large_document_is_split_and_results_merged():
+    import fda_sbom.inputs.ai_extract as mod
+    names = [f"lib{i:03d}" for i in range(200)]
+    text = "\n".join(f"{n} 1.0 " + "x" * 400 for n in names)  # about 88k characters
+    assert len(text) > 2 * mod.CHUNK_CHARS
+    client = ChunkClient(names)
+    comps, warnings = extract_components_with_warnings(text, "big.txt", client)
+    assert len(client.calls) > 2
+    assert all(len(u) < mod.CHUNK_CHARS + 500 for u in client.calls)
+    assert sorted(c.name for c in comps) == names  # none lost, none doubled by the overlap
+    assert warnings == []
+
+
+def test_unparseable_chunk_reply_warns_once_for_the_rest():
+    class Flaky(ChunkClient):
+        def complete(self, system, user):
+            reply = super().complete(system, user)
+            return reply if len(self.calls) == 1 else "[{\"name\": \"cut off"
+    text = "\n".join(f"lib{i:03d} 1.0 " + "x" * 400 for i in range(200))
+    comps, warnings = extract_components_with_warnings(
+        text, "big.txt", Flaky([f"lib{i:03d}" for i in range(200)]))
+    assert comps  # the first chunk's components survive
+    assert sum("not valid JSON" in w for w in warnings) == 1
+
+
 # ------------------------------------------------------------- read_document
 
 def test_read_txt_with_bom_and_bad_bytes(tmp_path):
