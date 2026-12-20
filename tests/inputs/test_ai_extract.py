@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -217,6 +218,56 @@ def test_unparseable_chunk_reply_warns_once_for_the_rest():
         text, "big.txt", Flaky([f"lib{i:03d}" for i in range(200)]))
     assert comps  # the first chunk's components survive
     assert sum("not valid JSON" in w for w in warnings) == 1
+
+
+def test_total_item_cap_applies_across_chunks_and_stops_calls(monkeypatch):
+    import fda_sbom.inputs.ai_extract as mod
+    monkeypatch.setattr(mod, "MAX_ITEMS", 3)
+    text = "\n".join(f"lib{i:03d} 1.0 " + "x" * 400 for i in range(200))
+
+    class Many:
+        calls = 0
+
+        def complete(self, system, user):
+            Many.calls += 1
+            names = re.findall(r"lib\d{3}", user)[:5]
+            return json.dumps([{"name": n, "version": "1.0", "producer": None} for n in names])
+    comps, warnings = extract_components_with_warnings(text, "big.txt", Many())
+    assert len(comps) == 3 and Many.calls <= 2
+    assert sum("first 3 items" in w for w in warnings) == 1
+
+
+CPE_DOC = ("Software Name Vendor Version CPE End of support date\n"
+           "7-zip Igor Pavlov 24.09 cpe:2.3:a:7-zip:7-zip:24.09:*:*:*:*:*:*:* 2/16/2024\n"
+           "Asio v.1.26.0 No cpe found in NVD. N/A")
+
+
+def test_cpe_and_end_of_support_kept_when_in_document():
+    reply = [{"name": "7-zip", "version": "24.09", "producer": "Igor Pavlov",
+              "cpe": "cpe:2.3:a:7-zip:7-zip:24.09:*:*:*:*:*:*:*", "end_of_support": "2024-02-16"},
+             {"name": "Asio", "version": "v.1.26.0", "producer": None,
+              "cpe": None, "end_of_support": None}]
+    comps, warnings = run(reply, text=CPE_DOC)
+    zip_, asio = comps
+    assert zip_.identifiers == ["cpe:2.3:a:7-zip:7-zip:24.09:*:*:*:*:*:*:*"]
+    assert str(zip_.end_of_support) == "2024-02-16"
+    assert asio.identifiers == [] and asio.end_of_support is None
+    assert warnings == []
+
+
+def test_invented_cpe_and_date_dropped_with_warning():
+    reply = [{"name": "7-zip", "version": "24.09", "producer": None,
+              "cpe": "cpe:2.3:a:7-zip:7-zip:99.9:*:*:*:*:*:*:*", "end_of_support": "2031-01-01"}]
+    comps, warnings = run(reply, text=CPE_DOC)
+    assert comps[0].identifiers == [] and comps[0].end_of_support is None
+    assert any("CPE" in w for w in warnings) and any("end-of-support" in w for w in warnings)
+
+
+def test_malformed_date_and_non_string_extras_ignored():
+    reply = [{"name": "7-zip", "version": "24.09", "producer": None,
+              "cpe": 5, "end_of_support": "16/02/2024"}]
+    comps, warnings = run(reply, text=CPE_DOC)
+    assert len(comps) == 1 and comps[0].end_of_support is None
 
 
 # ------------------------------------------------------------- read_document
